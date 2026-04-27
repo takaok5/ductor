@@ -59,3 +59,4 @@ python_best_practice.md
 run.py
 .planning/
 graphify-out/
+.tmp/
