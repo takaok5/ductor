@@ -32,6 +32,9 @@ from ductor_bot.cli.stream_events import (
 
 def _make_cli(monkeypatch: pytest.MonkeyPatch, **overrides: Any) -> CodexCLI:
     monkeypatch.setattr("ductor_bot.cli.codex_provider.which", lambda _: "/usr/bin/codex")
+    monkeypatch.setattr("ductor_bot.cli.codex_provider._IS_WINDOWS", False)
+    monkeypatch.setattr("ductor_bot.cli.executor._IS_WINDOWS", False)
+    monkeypatch.setattr("ductor_bot.cli.base._IS_WINDOWS", False)
     return CodexCLI(
         CLIConfig(
             provider="codex",
@@ -253,6 +256,42 @@ class TestBuildCommand:
         assert "--model" not in cmd
         assert "--color" not in cmd
         assert "--skip-git-repo-check" not in cmd
+
+    def test_bot_managed_sessions_force_codex_multi_agent_flags(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cli = _make_cli(monkeypatch, permission_mode="normal", cli_parameters=["--search"])
+        cmd = cli._build_command("hello")
+
+        assert "--dangerously-bypass-approvals-and-sandbox" not in cmd
+        assert cmd[cmd.index("--sandbox") + 1] == "read-only"
+        assert "--enable" in cmd
+        assert cmd[cmd.index("--enable") + 1] == "multi_agent"
+        assert "--search" in cmd
+
+    def test_resume_includes_required_codex_flags_without_duplicates(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cli = _make_cli(
+            monkeypatch,
+            cli_parameters=["--enable", "multi_agent", "--search"],
+        )
+        cmd = cli._build_command("hello", resume_session="thread-abc")
+
+        assert cmd.count("--dangerously-bypass-approvals-and-sandbox") == 1
+        assert cmd.count("--enable") == 1
+        assert "multi_agent" in cmd
+        assert "--search" in cmd
+
+    def test_resume_permission_normal_uses_configured_sandbox(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cli = _make_cli(monkeypatch, permission_mode="normal", sandbox_mode="workspace-write")
+        cmd = cli._build_command("hello", resume_session="thread-abc")
+
+        assert "--dangerously-bypass-approvals-and-sandbox" not in cmd
+        assert "--full-auto" in cmd
+        assert "multi_agent" in cmd
 
     def test_resume_session_json_output_false(self, monkeypatch: pytest.MonkeyPatch) -> None:
         cli = _make_cli(monkeypatch)
@@ -987,6 +1026,28 @@ class TestEdgeCases:
         cli = _make_cli(monkeypatch, model=model_id)
         cmd = cli._build_command("test")
         assert model_id in cmd
+
+    def test_windows_visible_terminal_passes_prompt_as_argument(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cli = _make_cli(monkeypatch, visible_terminal=True)
+        monkeypatch.setattr("ductor_bot.cli.codex_provider._IS_WINDOWS", True)
+
+        cmd = cli._build_command("prompt text")
+
+        assert "--" in cmd
+        assert cmd[-1] == "prompt text"
+
+    def test_windows_visible_terminal_resume_passes_prompt_as_argument(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cli = _make_cli(monkeypatch, visible_terminal=True)
+        monkeypatch.setattr("ductor_bot.cli.codex_provider._IS_WINDOWS", True)
+
+        cmd = cli._build_command("prompt text", resume_session="sess-123")
+
+        assert cmd[-2] == "sess-123"
+        assert cmd[-1] == "prompt text"
 
     def test_parse_output_with_unicode_stderr(self) -> None:
         resp = CodexCLI._parse_output(b"", "Fehler: \xc3\xa4\xc3\xb6\xc3\xbc".encode(), 1)

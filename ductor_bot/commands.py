@@ -15,26 +15,21 @@ from ductor_bot.i18n import t_cmd
 def get_bot_commands() -> list[tuple[str, str]]:
     """Return bot commands with translated descriptions."""
     return [
-        # Daily
+        ("control", t_cmd("bot.control")),
+        ("files", t_cmd("bot.files")),
+        ("activity", t_cmd("bot.activity")),
+        ("repo", t_cmd("bot.repo")),
+        ("active", t_cmd("bot.active")),
+        ("terminal", t_cmd("bot.terminal")),
+        ("attach", t_cmd("bot.attach")),
         ("new", t_cmd("bot.new")),
-        ("stop", t_cmd("bot.stop")),
-        ("interrupt", t_cmd("bot.interrupt")),
-        ("model", t_cmd("bot.model")),
-        ("status", t_cmd("bot.status")),
-        ("memory", t_cmd("bot.memory")),
-        # Automation & multi-agent
         ("session", t_cmd("bot.session")),
-        ("tasks", t_cmd("bot.tasks")),
-        ("cron", t_cmd("bot.cron")),
-        ("agent_commands", t_cmd("bot.agent_commands")),
-        # Browse & info
-        ("showfiles", t_cmd("bot.showfiles")),
-        ("info", t_cmd("bot.info")),
+        ("sessions", t_cmd("bot.sessions")),
+        ("status", t_cmd("bot.status")),
+        ("model", t_cmd("bot.model")),
+        ("stop", t_cmd("bot.stop")),
+        ("stop_all", t_cmd("multiagent.stop_all")),
         ("help", t_cmd("bot.help")),
-        # Maintenance (rare)
-        ("diagnose", t_cmd("bot.diagnose")),
-        ("upgrade", t_cmd("bot.upgrade")),
-        ("restart", t_cmd("bot.restart")),
     ]
 
 

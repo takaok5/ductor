@@ -61,6 +61,32 @@ class StreamingConfig(BaseModel):
     show_thinking_indicator: bool = True
 
 
+class RepoConfig(BaseModel):
+    """Named repository target selectable per chat/topic."""
+
+    name: str
+    path: str
+
+
+class ExecutionConfig(BaseModel):
+    """Execution mode settings for local provider processes."""
+
+    visible_terminal: bool = False
+    codex_backend: str = "exec"
+
+
+class MobileControlConfig(BaseModel):
+    """Telegram smartphone control panel settings."""
+
+    enabled: bool = True
+    activity_limit: int = 50
+    diff_max_chars: int = 3200
+    diff_context_lines: int = 3
+    show_summary_after_run: bool = True
+    redact_secrets: bool = True
+    persist_activity: bool = False
+
+
 class DockerConfig(BaseModel):
     """Settings for Docker-based CLI sandboxing."""
 
@@ -408,6 +434,9 @@ class AgentConfig(BaseModel):
     cli_timeout: float = 1800.0
     reasoning_effort: str = "medium"
     file_access: str = "all"
+    repos: list[RepoConfig] = Field(default_factory=list)
+    execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
+    mobile_control: MobileControlConfig = Field(default_factory=MobileControlConfig)
     gemini_api_key: str | None = None
     streaming: StreamingConfig = Field(default_factory=StreamingConfig)
     docker: DockerConfig = Field(default_factory=DockerConfig)

@@ -80,7 +80,9 @@ Changes take effect on the next CLI invocation (mtime-based cache invalidation, 
 | `permission_mode` | `str` | `"bypassPermissions"` | Provider sandbox/approval mode |
 | `cli_timeout` | `float` | `1800.0` | Legacy/global timeout. Still used by cron/webhook `cron_task`, inter-agent turns, stale-process heartbeat cleanup, and as fallback for unknown timeout paths |
 | `reasoning_effort` | `str` | `"medium"` | Default Codex reasoning level |
+| `execution` | `ExecutionConfig` | see below | Local process launch mode |
 | `file_access` | `str` | `"all"` | File access scope (`all`, `home`, `workspace`) for file sends and API `GET /files`; unknown values fall back to workspace-only |
+| `repos` | `list[RepoConfig]` | `[]` | Named repositories selectable per chat/topic via `/repo` |
 | `gemini_api_key` | `str \| None` | `None` | Config fallback key injected for Gemini API-key mode |
 | `transport` | `str` | `"telegram"` | Messaging transport: `"telegram"` or `"matrix"` |
 | `transports` | `list[str]` | `[]` | List of transports to run in parallel (e.g. `["telegram", "matrix"]`). When empty, falls back to single `transport` value. |
@@ -239,6 +241,16 @@ Behavior notes:
 - `show_reasoning_stream`: when the provider exposes reasoning/thinking blocks, stream them as separate Telegram messages instead of degrading them to a plain status indicator.
 - `show_tool_progress`: show live Telegram tool activity messages during streaming turns.
 - `show_thinking_indicator`: keep the lighter Telegram `THINKING` status indicator when no reasoning stream is being shown.
+
+## `ExecutionConfig`
+
+| Field | Type | Default |
+|---|---|---|
+| `visible_terminal` | `bool` | `false` |
+| `codex_backend` | `str` | `"exec"` |
+
+- `visible_terminal`: on Windows, launch provider subprocesses with a visible console window instead of `CREATE_NO_WINDOW`. The bot still tracks the process and streams output when supported.
+- `codex_backend`: `exec` uses the current CLI subprocess path; `app-server` enables the experimental shared-session Codex backend.
 
 ## `DockerConfig`
 

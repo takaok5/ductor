@@ -325,6 +325,8 @@ This is **hot-reloadable** — change the language without restarting the bot.
 | `/interrupt` | Interrupt current message, queued messages continue |
 | `/stop_all` | Kill everything — all messages, sessions, tasks, all agents |
 | `/status` | Session/provider/auth status |
+| `/repo [name]` | Show or switch the working repository for this chat/topic |
+| `/repos` | List configured repositories and pick one with buttons |
 | `/memory` | Show persistent memory |
 | `/session <prompt>` | Start a named background session |
 | `/sessions` | View/manage active sessions |

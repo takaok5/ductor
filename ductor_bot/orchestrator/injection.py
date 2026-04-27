@@ -45,12 +45,18 @@ async def _inject_prompt(  # noqa: PLR0913
     key = SessionKey(transport=transport, chat_id=chat_id, topic_id=topic_id)
     active = await orch._sessions.get_active(key)
     resume_id = active.session_id if active else None
+    provider = active.provider if active else None
+    model = active.model if active else None
+    working_dir = active.repo_path if active and active.repo_path else None
 
     request = AgentRequest(
         prompt=prompt,
         chat_id=chat_id,
         topic_id=topic_id,
         process_label=process_label,
+        provider_override=provider,
+        model_override=model,
+        working_dir_override=working_dir,
         resume_session=resume_id,
         timeout_seconds=orch._config.cli_timeout,
     )
@@ -104,6 +110,9 @@ def _get_or_create_interagent_session(
         logger.info("Inter-agent session reset: %s (sender=%s)", session_name, sender)
 
     model_name, provider_name = orch.resolve_runtime_target(orch._config.model)
+    active_session = orch._sessions.peek_active(SessionKey(chat_id=chat_id))
+    repo_name = (active_session.repo_name if active_session is not None else "") or ""
+    repo_path = (active_session.repo_path if active_session is not None else "") or ""
 
     ns = orch._named_sessions.get(chat_id, session_name)
     if ns is not None and ns.status != "ended":
@@ -132,6 +141,8 @@ def _get_or_create_interagent_session(
         chat_id=chat_id,
         provider=provider_name,
         model=model_name,
+        repo_name=repo_name,
+        repo_path=repo_path,
         session_id="",
         prompt_preview=f"Inter-agent session with {sender}",
         status="running",
@@ -185,6 +196,9 @@ async def handle_interagent_message(
         prompt=prompt,
         chat_id=chat_id,
         process_label=f"interagent:{sender}",
+        provider_override=ns.provider,
+        model_override=ns.model,
+        working_dir_override=ns.repo_path or None,
         resume_session=ns.session_id or None,
         timeout_seconds=orch._config.cli_timeout,
     )
@@ -221,6 +235,9 @@ async def handle_interagent_message(
             prompt=prompt,
             chat_id=chat_id,
             process_label=f"interagent:{sender}",
+            provider_override=ns.provider,
+            model_override=ns.model,
+            working_dir_override=ns.repo_path or None,
             resume_session=None,
             timeout_seconds=orch._config.cli_timeout,
         )

@@ -29,11 +29,18 @@ ORCHESTRATOR_COMMANDS: frozenset[str] = frozenset(
     {
         "status",
         "model",
+        "attach",
+        "terminal",
+        "detach",
+        "repo",
+        "repos",
+        "projects",
         "memory",
         "cron",
         "diagnose",
         "upgrade",
         "sessions",
+        "active",
         "tasks",
     }
 )

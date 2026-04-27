@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from ductor_bot.cli.auth import AuthResult, AuthStatus
+from ductor_bot.config import RepoConfig
 from ductor_bot.orchestrator.commands import (
+    cmd_active,
+    cmd_attach,
     cmd_cron,
+    cmd_detach,
     cmd_diagnose,
     cmd_memory,
     cmd_model,
+    cmd_repo,
+    cmd_sessions,
     cmd_status,
+    cmd_terminal,
 )
 from ductor_bot.orchestrator.core import Orchestrator
 from ductor_bot.session.key import SessionKey
@@ -79,6 +86,16 @@ async def test_model_same_provider_does_not_show_reset(orch: Orchestrator) -> No
     kill_mock.assert_called_once_with(1)
 
 
+async def test_model_switch_in_topic_kills_only_that_topic(orch: Orchestrator) -> None:
+    kill_mock = AsyncMock(return_value=1)
+    object.__setattr__(orch._process_registry, "kill_all", kill_mock)
+
+    result = await cmd_model(orch, SessionKey(chat_id=1, topic_id=22), "/model sonnet")
+
+    assert "sonnet" in result.text
+    kill_mock.assert_called_once_with(1, topic_id=22)
+
+
 # -- cmd_status --
 
 
@@ -117,6 +134,776 @@ async def test_status_shows_streaming_visibility_flags(orch: Orchestrator) -> No
     assert "Reasoning stream: on" in result.text
     assert "Tool progress: off" in result.text
     assert "Thinking indicator: off" in result.text
+
+
+async def test_repo_lists_configured_repositories(orch: Orchestrator) -> None:
+    repo_dir = orch.paths.ductor_home / "workspace" / "formazione"
+    repo_dir.mkdir(parents=True)
+    orch._config.repos = [RepoConfig(name="formazione", path=str(repo_dir))]
+
+    result = await cmd_repo(orch, SessionKey(chat_id=1), "/repo")
+
+    assert result.buttons is not None
+    assert "formazione" in result.text
+
+
+async def test_repo_switch_persists_on_chat_session(orch: Orchestrator) -> None:
+    repo_dir = orch.paths.ductor_home / "workspace" / "formazione"
+    repo_dir.mkdir(parents=True)
+    orch._config.repos = [RepoConfig(name="formazione", path=str(repo_dir))]
+
+    result = await cmd_repo(orch, SessionKey(chat_id=1), "/repo formazione")
+
+    assert "Repository switched" in result.text
+    session = await orch._sessions.get_active(SessionKey(chat_id=1))
+    assert session is not None
+    assert session.repo_name == "formazione"
+    assert session.repo_path == str(repo_dir)
+
+
+async def test_repo_path_adds_repo_to_config_and_selects_it(orch: Orchestrator) -> None:
+    repo_dir = orch.paths.ductor_home / "workspace" / "formedil-presenze"
+    repo_dir.mkdir(parents=True)
+
+    result = await cmd_repo(orch, SessionKey(chat_id=1), f"/repo {repo_dir}")
+
+    assert "Repository added and switched" in result.text
+    session = await orch._sessions.get_active(SessionKey(chat_id=1))
+    assert session is not None
+    assert session.repo_path == str(repo_dir)
+    assert session.repo_name == "formedil-presenze"
+    saved = json.loads(orch.paths.config_path.read_text(encoding="utf-8"))
+    assert any(repo["path"] == str(repo_dir) for repo in saved["repos"])
+
+
+async def test_status_shows_selected_repository(orch: Orchestrator) -> None:
+    repo_dir = orch.paths.ductor_home / "workspace" / "formazione"
+    repo_dir.mkdir(parents=True)
+    orch._config.repos = [RepoConfig(name="formazione", path=str(repo_dir))]
+    await orch._sessions.set_repo(SessionKey(chat_id=1), "formazione", str(repo_dir))
+
+    with (
+        patch("ductor_bot.orchestrator.commands.check_all_auth", return_value={}),
+        patch("ductor_bot.orchestrator.commands.get_git_branch", new=AsyncMock(return_value="dev")),
+    ):
+        result = await cmd_status(orch, SessionKey(chat_id=1), "/status")
+
+    assert "Repository: formazione" in result.text
+    assert "Branch: `dev`" in result.text
+
+
+async def test_status_shows_active_processes(orch: Orchestrator) -> None:
+    proc = MagicMock()
+    proc.pid = 321
+    proc.returncode = None
+    orch.process_registry.register(
+        chat_id=1,
+        process=proc,
+        label="main",
+        provider="codex",
+        model="gpt-5.4",
+        cwd="C:/FORMAZIONE_APP",
+        resume_session="codex-123",
+        visible=False,
+    )
+
+    with patch("ductor_bot.orchestrator.commands.check_all_auth", return_value={}):
+        result = await cmd_status(orch, SessionKey(chat_id=1), "/status")
+
+    assert "Active processes:" in result.text
+    assert "codex/gpt-5.4" in result.text
+    assert "pid=321" in result.text
+
+
+async def test_active_without_runs_shows_clear_instructions(orch: Orchestrator) -> None:
+    result = await cmd_active(orch, SessionKey(chat_id=1), "/active")
+
+    assert "No active runs." in result.text
+    assert "/new" in result.text
+    assert "/session <prompt>" in result.text
+    assert "/attach" in result.text
+
+
+async def test_active_lists_running_processes(orch: Orchestrator) -> None:
+    proc = MagicMock()
+    proc.pid = 777
+    proc.returncode = None
+    orch.process_registry.register(
+        chat_id=1,
+        process=proc,
+        label="main",
+        provider="codex",
+        model="gpt-5.4",
+        cwd="C:/FORMAZIONE_APP",
+        resume_session="codex-123",
+        visible=True,
+        persistent=True,
+    )
+
+    result = await cmd_active(orch, SessionKey(chat_id=1), "/active")
+
+    assert "Active processes:" in result.text
+    assert "codex/gpt-5.4" in result.text
+    assert "pid=777" in result.text
+    assert "visible/persistent/busy" in result.text
+
+
+async def test_sessions_lists_active_processes(orch: Orchestrator) -> None:
+    proc = MagicMock()
+    proc.pid = 654
+    proc.returncode = None
+    orch.process_registry.register(
+        chat_id=1,
+        process=proc,
+        label="main",
+        provider="claude",
+        model="opus",
+        cwd="C:/repo",
+        resume_session="claude-xyz",
+        visible=False,
+    )
+
+    result = await cmd_sessions(orch, SessionKey(chat_id=1), "/sessions")
+
+    assert "Active processes" in result.text
+    assert "claude/opus" in result.text
+    assert "pid=654" in result.text
+
+
+async def test_sessions_empty_shows_create_and_attach_hints(orch: Orchestrator) -> None:
+    result = await cmd_sessions(orch, SessionKey(chat_id=1), "/sessions")
+
+    assert "No active sessions." in result.text
+    assert "/session <prompt>" in result.text
+    assert "/attach" in result.text
+
+
+async def test_attach_named_session_binds_current_chat(orch: Orchestrator) -> None:
+    from ductor_bot.session.named import NamedSession
+
+    orch._named_sessions.add(
+        NamedSession(
+            name="focusfox",
+            chat_id=1,
+            provider="codex",
+            model="gpt-5.4",
+            repo_name="formazione",
+            repo_path="C:/FORMAZIONE_APP",
+            session_id="codex-12345678",
+            prompt_preview="prompt",
+            status="idle",
+            created_at=0.0,
+        )
+    )
+
+    ensure_terminal = AsyncMock(return_value=None)
+    object.__setattr__(orch, "ensure_session_terminal", ensure_terminal)
+
+    result = await cmd_attach(orch, SessionKey(chat_id=1), "/attach focusfox")
+
+    assert "Attached to named session `focusfox`" in result.text
+    ensure_terminal.assert_not_awaited()
+    session = await orch._sessions.get_active(SessionKey(chat_id=1))
+    assert session is not None
+    assert session.attached_label == "ns:focusfox"
+    assert session.session_id == "codex-12345678"
+
+
+async def test_detach_clears_attachment(orch: Orchestrator) -> None:
+    await orch._sessions.attach_session(
+        SessionKey(chat_id=1),
+        provider="codex",
+        model="gpt-5.4",
+        session_id="codex-123",
+        repo_name="formazione",
+        repo_path="C:/FORMAZIONE_APP",
+        label="ns:focusfox",
+        pid=123,
+        visible=False,
+    )
+
+    result = await cmd_detach(orch, SessionKey(chat_id=1), "/detach")
+
+    assert "Attachment cleared" in result.text
+    session = await orch._sessions.get_active(SessionKey(chat_id=1))
+    assert session is not None
+    assert session.attached_label is None
+    assert session.attached_pid is None
+
+
+async def test_terminal_without_session_shows_interactive_attach_selector(
+    orch: Orchestrator,
+) -> None:
+    with patch(
+        "ductor_bot.orchestrator.selectors.attach_selector.discover_external_sessions",
+        new=AsyncMock(return_value=[]),
+    ):
+        result = await cmd_terminal(orch, SessionKey(chat_id=1), "/terminal")
+
+    assert "Attach Center" in result.text
+    assert "Choose a session, then press `Open Windows`." in result.text
+    assert result.buttons is not None
+    assert result.buttons.rows[-1][0].callback_data == "asc:r"
+
+
+async def test_attach_manual_session_id(orch: Orchestrator) -> None:
+    await orch._sessions.set_repo(SessionKey(chat_id=1), "formazione", "C:/FORMAZIONE_APP")
+    ensure_terminal = AsyncMock(return_value=None)
+    object.__setattr__(orch, "ensure_session_terminal", ensure_terminal)
+
+    result = await cmd_attach(orch, SessionKey(chat_id=1), "/attach codex manual-sid-123")
+
+    assert "Attached to external session `manual-sid-123`" in result.text
+    ensure_terminal.assert_not_awaited()
+    session = await orch._sessions.get_active(SessionKey(chat_id=1))
+    assert session is not None
+    assert session.provider == "codex"
+    assert session.session_id == "manual-sid-123"
+    assert session.attached_label == "manual:codex"
+
+
+async def test_attach_selector_suggests_open_codex_sessions(orch: Orchestrator) -> None:
+    from ductor_bot.orchestrator.selectors.external_sessions import ExternalSessionSuggestion
+
+    suggestion = ExternalSessionSuggestion(
+        provider="codex",
+        session_id="019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+        cwd="C:/FORMAZIONE_APP",
+        model="gpt-5.5",
+        pid=1234,
+    )
+
+    with patch(
+        "ductor_bot.orchestrator.selectors.attach_selector.discover_external_sessions",
+        new=AsyncMock(return_value=[suggestion]),
+    ):
+        result = await cmd_attach(orch, SessionKey(chat_id=1), "/attach")
+
+    assert "Local TUI" in result.text
+    assert "not synced" in result.text
+    assert "019dc100..." in result.text
+    assert result.buttons is not None
+    assert result.buttons.rows[0][0].text == "Preview Convert"
+    assert result.buttons.rows[0][0].callback_data == (
+        "asc:previewwin:codex:019dc100-fabd-7cf1-bacb-d9ea2d18a943"
+    )
+    assert result.buttons.rows[0][1].text == "Attach Local"
+    assert result.buttons.rows[0][1].callback_data == (
+        "asc:ext:codex:019dc100-fabd-7cf1-bacb-d9ea2d18a943"
+    )
+
+
+async def test_attach_selector_shows_remote_sessions_as_sync_ready(
+    orch: Orchestrator,
+) -> None:
+    from ductor_bot.orchestrator.selectors.external_sessions import ExternalSessionSuggestion
+
+    key = SessionKey(chat_id=1)
+    await orch._sessions.set_repo(key, "formazione", "C:/FORMAZIONE_APP")
+    suggestion = ExternalSessionSuggestion(
+        provider="codex",
+        session_id="019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+        cwd="C:/FORMAZIONE_APP",
+        model="gpt-5.5",
+        pid=1234,
+        remote=True,
+    )
+
+    with (
+        patch(
+            "ductor_bot.orchestrator.selectors.attach_selector.discover_external_sessions",
+            new=AsyncMock(return_value=[suggestion]),
+        ),
+        patch(
+            "ductor_bot.orchestrator.selectors.attach_selector.get_git_branch",
+            new=AsyncMock(return_value="feat/mobile"),
+        ),
+    ):
+        result = await cmd_attach(orch, key, "/attach")
+
+    assert "Sync-ready terminals" in result.text
+    assert "Branch: `feat/mobile`" in result.text
+    assert result.buttons is not None
+    assert result.buttons.rows[0][0].text == "Use Sync"
+    assert result.buttons.rows[0][0].callback_data == (
+        "asc:ext:codex:019dc100-fabd-7cf1-bacb-d9ea2d18a943"
+    )
+    assert result.buttons.rows[0][1].text == "Preview Reuse"
+    assert result.buttons.rows[0][1].callback_data == (
+        "asc:previewwin:codex:019dc100-fabd-7cf1-bacb-d9ea2d18a943"
+    )
+
+
+async def test_attach_selector_shows_recent_sessions_as_open_sync(
+    orch: Orchestrator,
+) -> None:
+    from ductor_bot.orchestrator.selectors.external_sessions import ExternalSessionSuggestion
+
+    suggestion = ExternalSessionSuggestion(
+        provider="codex",
+        session_id="019dc200-fabd-7cf1-bacb-d9ea2d18a944",
+        cwd="C:/FORMAZIONE_APP",
+        model="gpt-5.5",
+        source="history",
+    )
+
+    with patch(
+        "ductor_bot.orchestrator.selectors.attach_selector.discover_external_sessions",
+        new=AsyncMock(return_value=[suggestion]),
+    ):
+        result = await cmd_attach(orch, SessionKey(chat_id=1), "/attach")
+
+    assert "Recent sessions" in result.text
+    assert result.buttons is not None
+    assert result.buttons.rows[0][0].text == "Preview Open"
+    assert result.buttons.rows[0][0].callback_data == (
+        "asc:previewwin:codex:019dc200-fabd-7cf1-bacb-d9ea2d18a944"
+    )
+    assert result.buttons.rows[0][1].text == "Attach"
+
+
+async def test_attach_discovered_session_binds_repo_and_pid(orch: Orchestrator) -> None:
+    from ductor_bot.orchestrator.selectors.attach_selector import handle_attach_callback
+    from ductor_bot.orchestrator.selectors.external_sessions import ExternalSessionSuggestion
+
+    repo_dir = orch.paths.ductor_home / "workspace" / "formazione"
+    repo_dir.mkdir(parents=True)
+    orch._config.repos = [RepoConfig(name="formazione", path=str(repo_dir))]
+    suggestion = ExternalSessionSuggestion(
+        provider="codex",
+        session_id="019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+        cwd=str(repo_dir),
+        model="gpt-5.5",
+        pid=1234,
+    )
+
+    with patch(
+        "ductor_bot.orchestrator.selectors.attach_selector.find_external_session",
+        new=AsyncMock(return_value=suggestion),
+    ):
+        await handle_attach_callback(
+            orch,
+            SessionKey(chat_id=1),
+            "asc:ext:codex:019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+        )
+
+    session = await orch._sessions.get_active(SessionKey(chat_id=1))
+    assert session is not None
+    assert session.repo_name == "formazione"
+    assert session.session_id == "019dc100-fabd-7cf1-bacb-d9ea2d18a943"
+    assert session.attached_pid == 1234
+    assert session.attached_visible is True
+
+
+async def test_attach_remote_discovered_session_adopts_backend(orch: Orchestrator) -> None:
+    from ductor_bot.orchestrator.selectors.attach_selector import handle_attach_callback
+    from ductor_bot.orchestrator.selectors.external_sessions import ExternalSessionSuggestion
+
+    key = SessionKey(chat_id=1)
+    orch._config.execution.codex_backend = "app-server"
+    suggestion = ExternalSessionSuggestion(
+        provider="codex",
+        session_id="019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+        cwd="C:/FORMAZIONE_APP",
+        model="gpt-5.5",
+        pid=1234,
+        remote=True,
+        remote_url="ws://127.0.0.1:49160",
+    )
+
+    with (
+        patch(
+            "ductor_bot.orchestrator.selectors.attach_selector.find_external_session",
+            new=AsyncMock(return_value=suggestion),
+        ),
+        patch(
+            "ductor_bot.orchestrator.selectors.attach_selector.adopt_codex_remote_backend",
+            new=AsyncMock(),
+        ) as adopt_backend,
+    ):
+        resp = await handle_attach_callback(
+            orch,
+            key,
+            "asc:ext:codex:019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+        )
+
+    adopt_backend.assert_awaited_once_with(suggestion)
+    assert "Session attached" in resp.text
+    assert "Attach Center" not in resp.text
+    assert resp.buttons is None
+
+
+async def test_convert_preview_shows_session_summary_before_open(
+    orch: Orchestrator,
+) -> None:
+    from ductor_bot.orchestrator.selectors.attach_selector import handle_attach_callback
+    from ductor_bot.orchestrator.selectors.external_sessions import (
+        CodexSessionPreview,
+        ExternalSessionSuggestion,
+    )
+
+    suggestion = ExternalSessionSuggestion(
+        provider="codex",
+        session_id="019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+        cwd="C:/FORMAZIONE_APP",
+        model="gpt-5.5",
+        pid=1234,
+        remote=False,
+    )
+    preview = CodexSessionPreview(
+        session_id=suggestion.session_id,
+        title="Fix Collabora integration",
+        last_role="assistant",
+        last_message="I found the WOPI URL issue.",
+        cwd="C:/FORMAZIONE_APP",
+        model="gpt-5.5",
+    )
+
+    with (
+        patch(
+            "ductor_bot.orchestrator.selectors.attach_selector.find_external_session",
+            new=AsyncMock(return_value=suggestion),
+        ),
+        patch(
+            "ductor_bot.orchestrator.selectors.attach_selector.read_codex_session_preview",
+            return_value=preview,
+        ),
+    ):
+        resp = await handle_attach_callback(
+            orch,
+            SessionKey(chat_id=1),
+            "asc:previewwin:codex:019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+        )
+
+    assert "Confirm Convert" in resp.text
+    assert "Fix Collabora integration" in resp.text
+    assert "I found the WOPI URL issue." in resp.text
+    assert resp.buttons is not None
+    assert resp.buttons.rows[0][0].text == "Confirm Convert"
+    assert resp.buttons.rows[0][0].callback_data == (
+        "asc:confirmwin:codex:019dc100-fabd-7cf1-bacb-d9ea2d18a943"
+    )
+    assert resp.buttons.rows[0][1].text == "Cancel"
+
+
+async def test_open_preview_shows_session_summary_before_open(
+    orch: Orchestrator,
+) -> None:
+    from ductor_bot.orchestrator.selectors.attach_selector import handle_attach_callback
+    from ductor_bot.orchestrator.selectors.external_sessions import (
+        CodexSessionPreview,
+        ExternalSessionSuggestion,
+    )
+
+    suggestion = ExternalSessionSuggestion(
+        provider="codex",
+        session_id="019dc200-fabd-7cf1-bacb-d9ea2d18a944",
+        cwd="C:/FORMAZIONE_APP",
+        model="gpt-5.5",
+        source="history",
+    )
+    preview = CodexSessionPreview(
+        session_id=suggestion.session_id,
+        title="Faraday Collabora research",
+        last_role="user",
+        last_message="Continue the investigation.",
+        cwd="C:/FORMAZIONE_APP",
+        model="gpt-5.5",
+    )
+
+    with (
+        patch(
+            "ductor_bot.orchestrator.selectors.attach_selector.find_external_session",
+            new=AsyncMock(return_value=suggestion),
+        ),
+        patch(
+            "ductor_bot.orchestrator.selectors.attach_selector.read_codex_session_preview",
+            return_value=preview,
+        ),
+    ):
+        resp = await handle_attach_callback(
+            orch,
+            SessionKey(chat_id=1),
+            "asc:previewwin:codex:019dc200-fabd-7cf1-bacb-d9ea2d18a944",
+        )
+
+    assert "Confirm Open" in resp.text
+    assert "Faraday Collabora research" in resp.text
+    assert "Continue the investigation." in resp.text
+    assert resp.buttons is not None
+    assert resp.buttons.rows[0][0].text == "Confirm Open"
+
+
+async def test_remote_preview_uses_reuse_language(orch: Orchestrator) -> None:
+    from ductor_bot.orchestrator.selectors.attach_selector import handle_attach_callback
+    from ductor_bot.orchestrator.selectors.external_sessions import (
+        CodexSessionPreview,
+        ExternalSessionSuggestion,
+    )
+
+    suggestion = ExternalSessionSuggestion(
+        provider="codex",
+        session_id="019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+        cwd="C:/FORMAZIONE_APP",
+        model="gpt-5.5",
+        pid=48836,
+        remote=True,
+        remote_url="ws://127.0.0.1:49160",
+    )
+    preview = CodexSessionPreview(
+        session_id=suggestion.session_id,
+        title="Fix Collabora integration",
+        last_role="assistant",
+        last_message="Remote terminal is already open.",
+        cwd="C:/FORMAZIONE_APP",
+        model="gpt-5.5",
+    )
+
+    with (
+        patch(
+            "ductor_bot.orchestrator.selectors.attach_selector.find_external_session",
+            new=AsyncMock(return_value=suggestion),
+        ),
+        patch(
+            "ductor_bot.orchestrator.selectors.attach_selector.read_codex_session_preview",
+            return_value=preview,
+        ),
+    ):
+        resp = await handle_attach_callback(
+            orch,
+            SessionKey(chat_id=1),
+            "asc:previewwin:codex:019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+        )
+
+    assert "Confirm Reuse" in resp.text
+    assert resp.buttons is not None
+    assert resp.buttons.rows[0][0].text == "Confirm Reuse"
+
+
+async def test_open_external_session_in_windows_starts_remote_terminal(
+    orch: Orchestrator,
+) -> None:
+    from ductor_bot.orchestrator.selectors.attach_selector import handle_attach_callback
+    from ductor_bot.orchestrator.selectors.external_sessions import ExternalSessionSuggestion
+
+    key = SessionKey(chat_id=1)
+    orch._config.execution.codex_backend = "app-server"
+    orch._config.repos = [
+        RepoConfig(name="formazione", path="C:/FORMAZIONE_APP"),
+    ]
+    await orch._sessions.set_repo(key, "formazione", "C:/FORMAZIONE_APP")
+    suggestion = ExternalSessionSuggestion(
+        provider="codex",
+        session_id="019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+        cwd="C:/UNREGISTERED_APP",
+        model="gpt-5.5",
+        pid=1234,
+        remote=False,
+    )
+    ensure_terminal = AsyncMock(return_value=MagicMock(process=MagicMock(pid=999)))
+    object.__setattr__(orch, "ensure_session_terminal", ensure_terminal)
+
+    async def _find_external_session(**kwargs: object) -> ExternalSessionSuggestion | None:
+        return None if kwargs.get("require_remote") else suggestion
+
+    with patch(
+        "ductor_bot.orchestrator.selectors.attach_selector.find_external_session",
+        new=AsyncMock(side_effect=_find_external_session),
+    ):
+        resp = await handle_attach_callback(
+            orch,
+            key,
+            "asc:confirmwin:codex:019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+        )
+
+    ensure_terminal.assert_awaited_once()
+    assert "Sync Windows terminal ready" in resp.text
+    assert "Provider: `codex`" in resp.text
+    assert "Session: `019dc100...`" in resp.text
+    assert "PID: `999`" in resp.text
+    assert "Attach Center" not in resp.text
+    assert resp.buttons is None
+    session = await orch._sessions.get_active(key)
+    assert session is not None
+    assert session.attached_label == "terminal:codex"
+    assert session.attached_pid == 999
+    assert session.repo_name == "UNREGISTERED_APP"
+    assert session.repo_path == "C:/UNREGISTERED_APP"
+
+
+async def test_open_external_session_reuses_remote_backend_and_adopts(
+    orch: Orchestrator,
+) -> None:
+    from ductor_bot.orchestrator.selectors.attach_selector import handle_attach_callback
+    from ductor_bot.orchestrator.selectors.external_sessions import ExternalSessionSuggestion
+
+    key = SessionKey(chat_id=1)
+    orch._config.execution.codex_backend = "app-server"
+    orch._config.repos = [
+        RepoConfig(name="formazione", path="C:/FORMAZIONE_APP"),
+    ]
+    await orch._sessions.set_repo(key, "formazione", "C:/FORMAZIONE_APP")
+    suggestion = ExternalSessionSuggestion(
+        provider="codex",
+        session_id="019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+        cwd="C:/UNREGISTERED_APP",
+        model="gpt-5.5",
+        pid=1234,
+        remote=True,
+        remote_url="ws://127.0.0.1:49160",
+    )
+    ensure_terminal = AsyncMock(return_value=MagicMock(process=MagicMock(pid=999)))
+    object.__setattr__(orch, "ensure_session_terminal", ensure_terminal)
+
+    with (
+        patch(
+            "ductor_bot.orchestrator.selectors.attach_selector.find_external_session",
+            new=AsyncMock(return_value=suggestion),
+        ),
+        patch(
+            "ductor_bot.orchestrator.selectors.attach_selector.adopt_codex_remote_backend",
+            new=AsyncMock(),
+        ) as adopt_backend,
+    ):
+        resp = await handle_attach_callback(
+            orch,
+            key,
+            "asc:confirmwin:codex:019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+        )
+
+    ensure_terminal.assert_not_awaited()
+    adopt_backend.assert_awaited_once_with(suggestion)
+    assert "PID: `1234`" in resp.text
+    session = await orch._sessions.get_active(key)
+    assert session is not None
+    assert session.attached_pid == 1234
+    assert session.repo_name == "UNREGISTERED_APP"
+    assert session.repo_path == "C:/UNREGISTERED_APP"
+
+
+async def test_attach_active_process_does_not_open_duplicate_terminal(orch: Orchestrator) -> None:
+    from ductor_bot.orchestrator.selectors.attach_selector import attach_active_process
+
+    proc = MagicMock()
+    proc.pid = 777
+    proc.returncode = None
+    orch.process_registry.register(
+        chat_id=1,
+        process=proc,
+        label="terminal:codex",
+        provider="codex",
+        model="gpt-5.5",
+        cwd="C:/FORMAZIONE_APP",
+        resume_session="codex-open-session",
+        visible=True,
+        busy=False,
+        persistent=True,
+    )
+    ensure_terminal = AsyncMock(return_value=None)
+    object.__setattr__(orch, "ensure_session_terminal", ensure_terminal)
+
+    await attach_active_process(orch, SessionKey(chat_id=1), 777)
+
+    ensure_terminal.assert_not_awaited()
+    session = await orch._sessions.get_active(SessionKey(chat_id=1))
+    assert session is not None
+    assert session.session_id == "codex-open-session"
+    assert session.attached_pid == 777
+
+
+async def test_terminal_requires_active_session(orch: Orchestrator) -> None:
+    with patch(
+        "ductor_bot.orchestrator.selectors.attach_selector.discover_external_sessions",
+        new=AsyncMock(return_value=[]),
+    ):
+        result = await cmd_terminal(orch, SessionKey(chat_id=1), "/terminal")
+
+    assert "Attach Center" in result.text
+    assert "Choose a session, then press `Open Windows`." in result.text
+    assert result.buttons is not None
+
+
+async def test_terminal_reuses_open_external_codex_session(orch: Orchestrator) -> None:
+    from ductor_bot.orchestrator.selectors.external_sessions import ExternalSessionSuggestion
+
+    key = SessionKey(chat_id=1)
+    orch._config.repos = [
+        RepoConfig(name="formazione", path="C:/FORMAZIONE_APP"),
+    ]
+    await orch._sessions.attach_session(
+        key,
+        provider="codex",
+        model="gpt-5.5",
+        session_id="019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+        repo_name="formazione",
+        repo_path="C:/FORMAZIONE_APP",
+        label="manual:codex",
+        pid=None,
+        visible=False,
+    )
+    ensure_terminal = AsyncMock(return_value=MagicMock(process=MagicMock(pid=999)))
+    object.__setattr__(orch, "ensure_session_terminal", ensure_terminal)
+    suggestion = ExternalSessionSuggestion(
+        provider="codex",
+        session_id="019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+        cwd="C:/UNREGISTERED_APP",
+        model="gpt-5.5",
+        pid=1234,
+    )
+
+    with patch(
+        "ductor_bot.orchestrator.commands.find_external_session",
+        new=AsyncMock(return_value=suggestion),
+    ):
+        result = await cmd_terminal(orch, key, "/terminal")
+
+    ensure_terminal.assert_not_awaited()
+    assert "Terminal already open" in result.text
+    session = await orch._sessions.get_active(key)
+    assert session is not None
+    assert session.attached_label == "external:codex"
+    assert session.attached_pid == 1234
+    assert session.repo_name == "UNREGISTERED_APP"
+    assert session.repo_path == "C:/UNREGISTERED_APP"
+
+
+async def test_terminal_app_server_ignores_non_remote_external_session(
+    orch: Orchestrator,
+) -> None:
+    from ductor_bot.orchestrator.selectors.external_sessions import ExternalSessionSuggestion
+
+    key = SessionKey(chat_id=1)
+    orch._config.execution.codex_backend = "app-server"
+    await orch._sessions.attach_session(
+        key,
+        provider="codex",
+        model="gpt-5.5",
+        session_id="019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+        repo_name="formazione",
+        repo_path="C:/FORMAZIONE_APP",
+        label="manual:codex",
+        pid=None,
+        visible=False,
+    )
+    ensure_terminal = AsyncMock(return_value=MagicMock(process=MagicMock(pid=999)))
+    object.__setattr__(orch, "ensure_session_terminal", ensure_terminal)
+    suggestion = ExternalSessionSuggestion(
+        provider="codex",
+        session_id="019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+        cwd="C:/FORMAZIONE_APP",
+        model="gpt-5.5",
+        pid=1234,
+        remote=False,
+    )
+
+    with patch(
+        "ductor_bot.orchestrator.commands.find_external_session",
+        new=AsyncMock(return_value=None if not suggestion.remote else suggestion),
+    ):
+        result = await cmd_terminal(orch, key, "/terminal")
+
+    ensure_terminal.assert_awaited_once()
+    assert "Terminal ready" in result.text
 
 
 # -- cmd_memory --

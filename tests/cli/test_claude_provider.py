@@ -176,6 +176,17 @@ class TestBuildCommand:
         cmd = cli._build_command("the prompt text")
         assert cmd[-1] == "the prompt text"
 
+    def test_windows_visible_terminal_passes_prompt_as_argument(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("ductor_bot.cli.claude_provider._IS_WINDOWS", True)
+        cli = _make_cli(monkeypatch, visible_terminal=True)
+
+        cmd = cli._build_command("hello world")
+
+        assert "--" in cmd
+        assert cmd[-1] == "hello world"
+
 
 class TestBuildCommandStreaming:
     def test_replaces_json_with_stream_json(self, monkeypatch: pytest.MonkeyPatch) -> None:

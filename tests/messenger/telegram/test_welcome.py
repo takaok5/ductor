@@ -225,18 +225,18 @@ class TestBuildWelcomeKeyboard:
         kb = build_welcome_keyboard()
         assert len(kb.inline_keyboard) == 3
 
-    def test_each_row_has_one_button(self) -> None:
+    def test_each_row_has_two_buttons(self) -> None:
         from ductor_bot.messenger.telegram.welcome import build_welcome_keyboard
 
         kb = build_welcome_keyboard()
         for row in kb.inline_keyboard:
-            assert len(row) == 1
+            assert len(row) == 2
 
     def test_callback_data_matches_welcome_keys(self) -> None:
         from ductor_bot.messenger.telegram.welcome import WELCOME_CALLBACKS, build_welcome_keyboard
 
         kb = build_welcome_keyboard()
-        callback_keys = [row[0].callback_data for row in kb.inline_keyboard]
+        callback_keys = [button.callback_data for row in kb.inline_keyboard for button in row]
 
         for key in callback_keys:
             assert key in WELCOME_CALLBACKS
@@ -247,9 +247,9 @@ class TestBuildWelcomeKeyboard:
         kb = build_welcome_keyboard()
 
         for row in kb.inline_keyboard:
-            btn = row[0]
-            assert btn.callback_data is not None
-            assert btn.text == _BUTTON_LABELS[btn.callback_data]
+            for btn in row:
+                assert btn.callback_data is not None
+                assert btn.text == _BUTTON_LABELS[btn.callback_data]
 
 
 # ---------------------------------------------------------------------------
@@ -258,7 +258,10 @@ class TestBuildWelcomeKeyboard:
 
 
 class TestIsWelcomeCallback:
-    @pytest.mark.parametrize("data", ["w:1", "w:2", "w:3"])
+    @pytest.mark.parametrize(
+        "data",
+        ["w:repo", "w:attach", "w:active", "w:terminal", "w:new", "w:status"],
+    )
     def test_valid_welcome_data(self, data: str) -> None:
         from ductor_bot.messenger.telegram.welcome import is_welcome_callback
 
@@ -296,9 +299,12 @@ class TestResolveWelcomeCallback:
     @pytest.mark.parametrize(
         ("key", "expected_substring"),
         [
-            ("w:1", "ductor.dev"),
-            ("w:2", "system"),
-            ("w:3", "introduce"),
+            ("w:repo", "/repo"),
+            ("w:attach", "/attach"),
+            ("w:active", "/active"),
+            ("w:terminal", "/terminal"),
+            ("w:new", "/new"),
+            ("w:status", "/status"),
         ],
     )
     def test_known_keys_return_prompt(self, key: str, expected_substring: str) -> None:

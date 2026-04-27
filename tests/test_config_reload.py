@@ -56,10 +56,15 @@ class TestDiffConfigs:
 
 class TestClassifyChanges:
     def test_hot_reloadable(self) -> None:
-        changes = {"model": ("sonnet", "opus"), "reasoning_effort": ("low", "high")}
+        changes = {
+            "model": ("sonnet", "opus"),
+            "reasoning_effort": ("low", "high"),
+            "repos": ([], [{"name": "repo", "path": "C:/repo"}]),
+        }
         hot, restart = classify_changes(changes)
         assert "model" in hot
         assert "reasoning_effort" in hot
+        assert "repos" in hot
         assert restart == []
 
     def test_restart_required(self) -> None:

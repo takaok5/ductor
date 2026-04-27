@@ -22,11 +22,7 @@ from aiogram.types import (
 
 from ductor_bot.bus.lock_pool import LockPool
 from ductor_bot.log_context import set_log_context
-from ductor_bot.messenger.telegram.abort import (
-    is_abort_all_message,
-    is_abort_message,
-    is_interrupt_message,
-)
+from ductor_bot.messenger.telegram.abort import is_abort_message, is_interrupt_message
 from ductor_bot.messenger.telegram.dedup import DedupeCache, build_dedup_key
 from ductor_bot.messenger.telegram.topic import (
     TopicNameCache,
@@ -54,9 +50,23 @@ QUICK_COMMANDS: frozenset[str] = frozenset(
         "/memory",
         "/cron",
         "/diagnose",
+        "/control",
+        "/files",
+        "/activity",
+        "/help",
         "/model",
+        "/new",
+        "/attach",
+        "/terminal",
+        "/detach",
+        "/repo",
+        "/repos",
+        "/projects",
         "/showfiles",
         "/sessions",
+        "/stop_all",
+        "/stop",
+        "/active",
         "/tasks",
         "/where",
         "/leave",
@@ -74,7 +84,19 @@ def is_quick_command(text: str, bot_username: str | None = None) -> bool:
     (``/status@my_bot``), and commands with arguments (``/model sonnet``).
     Commands addressed to a different bot (``/status@other_bot``) are rejected.
     """
-    cmd_part = text.strip().lower().split(None, 1)[0] if text.strip() else ""
+    stripped = text.strip()
+    if not stripped:
+        return False
+
+    # Persistent Telegram reply keyboards send labels as plain messages. Treat
+    # those labels as quick commands too, otherwise mobile controls queue behind
+    # the active chat lock and appear unresponsive.
+    from ductor_bot.messenger.telegram.sender import is_contextual_reply_keyboard_label
+
+    if is_contextual_reply_keyboard_label(stripped):
+        return True
+
+    cmd_part = stripped.lower().split(None, 1)[0]
     if "@" in cmd_part:
         cmd, mention = cmd_part.split("@", 1)
         if bot_username and mention != bot_username.lower():
@@ -265,23 +287,15 @@ class SequentialMiddleware(BaseMiddleware):
 
     async def _check_abort(self, chat_id: int, text: str, event: Message) -> bool:
         """Check for interrupt, abort-all and abort triggers. Returns True if handled."""
-        # Check interrupt FIRST — "esc" and "interrupt" trigger soft SIGINT,
-        # not a full kill.  Must come before abort which would match too.
+        # Check interrupt first so explicit soft-interrupt commands do not fall
+        # through to any destructive controls.
         if self._interrupt_handler and is_interrupt_message(text):
             logger.debug("Interrupt trigger detected text=%s", text[:40])
             handled = await self._interrupt_handler(chat_id, event)
             if handled:
                 return True
 
-        # Check "stop all" BEFORE "stop" — "stop all" contains "stop"
-        if self._abort_all_handler and is_abort_all_message(text):
-            logger.debug("Abort-all trigger detected text=%s", text[:40])
-            handled = await self._abort_all_handler(chat_id, event)
-            if handled:
-                await self.drain_pending(chat_id)
-                return True
-
-        if self._abort_handler and is_abort_message(text):
+        if self._abort_handler and is_abort_message(text, self._bot_username):
             logger.debug("Abort trigger detected text=%s", text[:40])
             handled = await self._abort_handler(chat_id, event)
             if handled:

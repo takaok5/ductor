@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from ductor_bot.cli.coalescer import CoalesceConfig, StreamCoalescer
 from ductor_bot.messenger.telegram.sender import (
     SendRichOpts,
+    build_contextual_reply_keyboard,
     send_files_from_text,
     send_rich,
 )
@@ -212,6 +213,10 @@ async def run_non_streaming_message(
         footer = _build_footer(result, dispatch.scene_config)
         result.text += footer
         reply_id = dispatch.reply_to.message_id if dispatch.reply_to else None
+        reply_keyboard = await build_contextual_reply_keyboard(
+            dispatch.orchestrator,
+            dispatch.key,
+        )
         await send_rich(
             dispatch.bot,
             dispatch.key.chat_id,
@@ -219,6 +224,7 @@ async def run_non_streaming_message(
             SendRichOpts(
                 reply_to_message_id=reply_id,
                 allowed_roots=dispatch.allowed_roots,
+                reply_keyboard=reply_keyboard,
                 thread_id=dispatch.thread_id,
             ),
         )
@@ -240,11 +246,13 @@ async def run_streaming_message(  # noqa: C901, PLR0915
         enabled=_status_reaction_enabled(dispatch.scene_config),
     )
 
+    reply_keyboard = await build_contextual_reply_keyboard(dispatch.orchestrator, dispatch.key)
     editor = create_stream_editor(
         dispatch.bot,
         dispatch.key.chat_id,
         reply_to=dispatch.message,
         cfg=dispatch.streaming_cfg,
+        reply_keyboard=reply_keyboard,
         thread_id=dispatch.thread_id,
     )
     streamed_text_sent = False
@@ -374,6 +382,10 @@ async def run_streaming_message(  # noqa: C901, PLR0915
                 SendRichOpts(
                     reply_to_message_id=dispatch.message.message_id,
                     allowed_roots=dispatch.allowed_roots,
+                    reply_keyboard=await build_contextual_reply_keyboard(
+                        dispatch.orchestrator,
+                        dispatch.key,
+                    ),
                     thread_id=dispatch.thread_id,
                 ),
             )

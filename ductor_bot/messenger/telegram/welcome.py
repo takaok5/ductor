@@ -16,22 +16,28 @@ if TYPE_CHECKING:
 
 _WELCOME_PREFIX = "w:"
 
-_CALLBACK_KEYS = ("w:1", "w:2", "w:3")
+_CALLBACK_KEYS = ("w:repo", "w:attach", "w:active", "w:terminal", "w:new", "w:status")
 
 
 def _welcome_callbacks() -> dict[str, str]:
     return {
-        "w:1": t("welcome.prompt_know"),
-        "w:2": t("welcome.prompt_system"),
-        "w:3": t("welcome.prompt_who"),
+        "w:repo": "/repo",
+        "w:attach": "/attach",
+        "w:active": "/active",
+        "w:terminal": "/terminal",
+        "w:new": "/new",
+        "w:status": "/status",
     }
 
 
 def _button_labels_dict() -> dict[str, str]:
     return {
-        "w:1": t("welcome.btn_know"),
-        "w:2": t("welcome.btn_system"),
-        "w:3": t("welcome.btn_who"),
+        "w:repo": "Choose Repo",
+        "w:attach": "Attach Session",
+        "w:active": "Active",
+        "w:terminal": "Open Terminal",
+        "w:new": "New Session",
+        "w:status": "Status",
     }
 
 
@@ -93,11 +99,17 @@ def build_welcome_text(
 
 
 def build_welcome_keyboard() -> InlineKeyboardMarkup:
-    """Build the 3 quick-start buttons."""
+    """Build the quick-start buttons aligned with canonical Telegram commands."""
     labels = _button_labels_dict()
+    rows = [
+        ["w:repo", "w:attach"],
+        ["w:active", "w:terminal"],
+        ["w:new", "w:status"],
+    ]
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=label, callback_data=key)] for key, label in labels.items()
+            [InlineKeyboardButton(text=labels[key], callback_data=key) for key in row]
+            for row in rows
         ],
     )
 

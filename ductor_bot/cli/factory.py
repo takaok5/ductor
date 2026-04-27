@@ -18,6 +18,11 @@ def create_cli(config: CLIConfig) -> BaseCLI:
         return GeminiCLI(config)
 
     if config.provider == "codex":
+        if config.codex_backend == "app-server":
+            from ductor_bot.cli.codex_app_server_provider import CodexAppServerCLI
+
+            return CodexAppServerCLI(config)
+
         from ductor_bot.cli.codex_provider import CodexCLI
 
         return CodexCLI(config)

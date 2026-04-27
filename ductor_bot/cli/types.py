@@ -55,6 +55,7 @@ class AgentRequest:
     chat_id: int = 0
     topic_id: int | None = None
     process_label: str = "main"
+    working_dir_override: str | None = None
     resume_session: str | None = None
     continue_session: bool = False
     timeout_seconds: float | None = None

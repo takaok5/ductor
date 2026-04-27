@@ -4,16 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import html as html_mod
+import inspect
 import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
-from aiogram.types import FSInputFile, InlineKeyboardMarkup, ReplyParameters
+from aiogram.types import (
+    FSInputFile,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    ReplyParameters,
+)
 
 from ductor_bot.files.tags import FILE_PATH_RE, extract_file_paths, guess_mime, path_from_file_tag
 from ductor_bot.messenger.send_opts import BaseSendOpts
@@ -22,11 +29,21 @@ from ductor_bot.messenger.telegram.formatting import (
     markdown_to_telegram_html,
     split_html_message,
 )
+from ductor_bot.orchestrator.context_indicators import (
+    get_git_branch,
+)
+from ductor_bot.orchestrator.selectors.external_sessions import (
+    ExternalSessionSuggestion,
+    discover_external_sessions,
+)
 from ductor_bot.security.paths import is_path_safe
 
 if TYPE_CHECKING:
     from aiogram import Bot
     from aiogram.types import Message
+
+    from ductor_bot.orchestrator.core import Orchestrator
+    from ductor_bot.session.key import SessionKey
 
 
 @dataclass(slots=True)
@@ -35,7 +52,28 @@ class SendRichOpts(BaseSendOpts):
 
     reply_to_message_id: int | None = None
     reply_markup: InlineKeyboardMarkup | None = None
+    reply_keyboard: ReplyKeyboardMarkup | None = None
     thread_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyKeyboardState:
+    """State used to render the persistent Telegram command keyboard."""
+
+    repo_name: str | None = None
+    branch_name: str | None = None
+    model_name: str | None = None
+    attached_label: str | None = None
+    busy: bool = False
+    session_actions: tuple[ReplyKeyboardSessionAction, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyKeyboardSessionAction:
+    """One concrete session action shown directly in the reply keyboard."""
+
+    label: str
+    callback_data: str
 
 
 logger = logging.getLogger(__name__)
@@ -43,6 +81,247 @@ logger = logging.getLogger(__name__)
 _PHOTO_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"})
 _VIDEO_SUFFIXES = frozenset({".mp4"})
 _AUDIO_SUFFIXES = frozenset({".mp3", ".m4a"})
+_SESSION_SHORT_ID_RE = re.compile(r"^[0-9a-f]{4,32}$", re.IGNORECASE)
+_SESSION_ACTION_LABEL_PREFIX = "Action:"
+_SESSION_ACTION_CACHE: dict[tuple[int, int | None, str], str] = {}
+
+_STATIC_REPLY_KEYBOARD_COMMANDS: dict[str, str] = {
+    "Control Panel": "/control",
+    "Active Runs": "/active",
+    "Files": "/files",
+    "Terminal": "/terminal",
+    "Help": "/help",
+    "/stop_all": "/stop_all",
+    "/stop": "/stop",
+}
+_INLINE_CONTROL_LABEL_COMMANDS: dict[str, str] = {
+    "Active": "/active",
+    "Activity": "/activity",
+    "Attach": "/attach",
+    "Attach Center": "/attach",
+    "Cancel": "/control",
+    "Choose Repo": "/repo",
+    "Confirm": "/control",
+    "Model": "/model",
+    "New Chat": "/new",
+    "Open Windows": "/terminal",
+    "Refresh": "/control",
+    "Repo": "/repo",
+    "Session": "/session",
+    "Session Tools": "/session",
+    "Sessions": "/sessions",
+    "Show Diff": "/files",
+    "Status": "/status",
+}
+_CASELESS_CONTROL_LABEL_COMMANDS: dict[str, str] = {
+    label.casefold(): command
+    for label, command in {
+        **_STATIC_REPLY_KEYBOARD_COMMANDS,
+        **_INLINE_CONTROL_LABEL_COMMANDS,
+    }.items()
+    if " " in label
+}
+_DYNAMIC_REPLY_KEYBOARD_PREFIXES: tuple[tuple[str, str], ...] = ()
+
+_REPLY_KEYBOARD_COMMANDS: dict[str, str] = dict(_STATIC_REPLY_KEYBOARD_COMMANDS)
+
+
+def _keyboard_rows_for_state(
+    state: ReplyKeyboardState | None,
+) -> tuple[tuple[tuple[str, str], ...], ...]:
+    state = state or ReplyKeyboardState()
+    if state.busy:
+        return (
+            (("Control Panel", "/control"), ("Active Runs", "/active"), ("/stop", "/stop")),
+            (("Files", "/files"), ("Terminal", "/terminal"), ("Help", "/help")),
+            (("/stop_all", "/stop_all"),),
+        )
+    return (
+        (("Control Panel", "/control"), ("Active Runs", "/active"), ("Files", "/files")),
+        (("Terminal", "/terminal"), ("Help", "/help"), ("/stop_all", "/stop_all")),
+    )
+
+
+def build_main_reply_keyboard(
+    state: ReplyKeyboardState | None = None,
+) -> ReplyKeyboardMarkup:
+    """Return the persistent Telegram keyboard for the current command set."""
+    rows = _keyboard_rows_for_state(state)
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=label) for label, _command in row]
+            for row in rows
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="Choose a command or type a message",
+    )
+
+
+def resolve_main_reply_keyboard_command(text: str) -> str | None:
+    """Map a persistent keyboard label to its canonical command."""
+    stripped = text.strip()
+    direct = _REPLY_KEYBOARD_COMMANDS.get(stripped)
+    if direct is not None:
+        return direct
+    if stripped.startswith("/"):
+        return _REPLY_KEYBOARD_COMMANDS.get(stripped.casefold())
+    key = stripped.casefold()
+    for prefix, command in _DYNAMIC_REPLY_KEYBOARD_PREFIXES:
+        if key.startswith(prefix):
+            return command
+    return None
+
+
+def resolve_control_label_command(text: str) -> str | None:
+    """Map known UI button labels to safe local commands."""
+    stripped = text.strip()
+    direct = resolve_main_reply_keyboard_command(stripped)
+    if direct is not None:
+        return direct
+    direct = _INLINE_CONTROL_LABEL_COMMANDS.get(stripped)
+    if direct is not None:
+        return direct
+    return _CASELESS_CONTROL_LABEL_COMMANDS.get(stripped.casefold())
+
+
+def is_contextual_reply_keyboard_label(text: str) -> bool:
+    """Return True when *text* looks like one of our persistent keyboard labels."""
+    return resolve_control_label_command(text) is not None
+
+
+async def resolve_contextual_reply_keyboard_action(
+    orch: Orchestrator,
+    key: SessionKey,
+    text: str,
+) -> str | None:
+    """Resolve persistent keyboard labels to executable actions."""
+    del orch
+    del key
+    return resolve_control_label_command(text)
+
+
+def _cached_session_action(key: SessionKey, label: str) -> str | None:
+    return _SESSION_ACTION_CACHE.get((key.chat_id, key.topic_id, label.strip().casefold()))
+
+
+def _replace_cached_session_actions(
+    key: SessionKey,
+    actions: tuple[ReplyKeyboardSessionAction, ...],
+) -> None:
+    prefix = (key.chat_id, key.topic_id)
+    for cache_key in [cache_key for cache_key in _SESSION_ACTION_CACHE if cache_key[:2] == prefix]:
+        del _SESSION_ACTION_CACHE[cache_key]
+    for action in actions[:3]:
+        _SESSION_ACTION_CACHE[(key.chat_id, key.topic_id, action.label.casefold())] = action.callback_data
+
+
+async def build_contextual_reply_keyboard(
+    orch: Orchestrator,
+    key: SessionKey,
+) -> ReplyKeyboardMarkup:
+    """Build the persistent keyboard from the current chat/session state."""
+    session = await _active_session_or_none(orch, key)
+    repo_path = _str_attr(session, "repo_path")
+    branch_name = await get_git_branch(repo_path)
+    raw_busy = orch.is_chat_busy(key.chat_id, key.topic_id)
+    busy = raw_busy if isinstance(raw_busy, bool) else False
+    _replace_cached_session_actions(key, ())
+    state = ReplyKeyboardState(
+        repo_name=_str_attr(session, "repo_name"),
+        branch_name=branch_name,
+        model_name=_str_attr(session, "model") or _str_attr(getattr(orch, "_config", None), "model"),
+        attached_label=_str_attr(session, "attached_label"),
+        busy=busy,
+    )
+    return build_main_reply_keyboard(state)
+
+
+async def _active_session_or_none(orch: Orchestrator, key: SessionKey) -> object | None:
+    sessions = getattr(orch, "_sessions", None)
+    if sessions is None:
+        return None
+    maybe_session = sessions.get_active(key)
+    if inspect.isawaitable(maybe_session):
+        return cast("object | None", await maybe_session)
+    return None
+
+
+def _str_attr(obj: object | None, name: str) -> str | None:
+    value = getattr(obj, name, None)
+    return value if isinstance(value, str) and value else None
+
+
+async def _session_actions_for_keyboard(
+    *,
+    current_repo_path: str | None,
+) -> tuple[ReplyKeyboardSessionAction, ...]:
+    suggestions = await _discover_keyboard_sessions(current_repo_path=current_repo_path, limit=8)
+    actions: list[ReplyKeyboardSessionAction] = []
+    used_labels: set[str] = set()
+    used_session_ids: set[str] = set()
+    for item in suggestions:
+        if item.session_id in used_session_ids:
+            continue
+        action = _action_for_external_session(item)
+        if action is None or action.label in used_labels:
+            continue
+        actions.append(action)
+        used_labels.add(action.label)
+        used_session_ids.add(item.session_id)
+        if len(actions) >= 3:
+            break
+    return tuple(actions)
+
+
+async def _discover_keyboard_sessions(
+    *,
+    current_repo_path: str | None,
+    limit: int,
+) -> list[ExternalSessionSuggestion]:
+    return await discover_external_sessions(current_repo_path=current_repo_path, limit=limit)
+
+
+def _action_for_external_session(
+    item: ExternalSessionSuggestion,
+) -> ReplyKeyboardSessionAction | None:
+    provider = item.provider
+    session_id = item.session_id
+    if not provider or not session_id:
+        return None
+    short_id = session_id[:8]
+    source = item.source
+    remote = item.remote
+    if source == "running" and remote:
+        return ReplyKeyboardSessionAction(
+            label=f"{_SESSION_ACTION_LABEL_PREFIX} Use {short_id}",
+            callback_data=f"asc:ext:{provider}:{session_id}",
+        )
+    if source == "running":
+        return ReplyKeyboardSessionAction(
+            label=f"{_SESSION_ACTION_LABEL_PREFIX} Preview Convert {short_id}",
+            callback_data=f"asc:previewwin:{provider}:{session_id}",
+        )
+    return ReplyKeyboardSessionAction(
+        label=f"{_SESSION_ACTION_LABEL_PREFIX} Preview Open {short_id}",
+        callback_data=f"asc:previewwin:{provider}:{session_id}",
+    )
+
+
+def _parse_session_action_label(text: str) -> tuple[str, str] | None:
+    parts = text.strip().split()
+    if not parts or parts[0].casefold() != _SESSION_ACTION_LABEL_PREFIX.casefold():
+        return None
+    if len(parts) == 4 and parts[1].casefold() in {"preview", "review"}:
+        verb, short_id = parts[2].casefold(), parts[3]
+    elif len(parts) == 3:
+        verb, short_id = parts[1].casefold(), parts[2]
+    else:
+        return None
+    if not _SESSION_SHORT_ID_RE.fullmatch(short_id):
+        return None
+    action = {"convert": "convert", "use": "use", "open": "open"}.get(verb)
+    return (action, short_id) if action is not None else None
 
 
 def _select_telegram_upload_mode(path: Path, mime: str) -> str:
@@ -124,12 +403,14 @@ async def send_files_from_text(
         )
 
 
-async def _send_text_chunks(
+async def _send_text_chunks(  # noqa: PLR0913
     bot: Bot,
     chat_id: int,
     clean_text: str,
     *,
     reply_to_message_id: int | None = None,
+    reply_keyboard: ReplyKeyboardMarkup | None = None,
+    inline_reply_markup: InlineKeyboardMarkup | None = None,
     thread_id: int | None = None,
 ) -> Message | None:
     """Send *clean_text* as HTML chunks, falling back to plain text on error."""
@@ -137,12 +418,20 @@ async def _send_text_chunks(
     html_text = markdown_to_telegram_html(clean_text)
     chunks = split_html_message(html_text)
     for i, chunk in enumerate(chunks):
+        reply_markup = (
+            inline_reply_markup
+            if inline_reply_markup is not None and i == len(chunks) - 1
+            else (reply_keyboard or build_main_reply_keyboard())
+            if inline_reply_markup is None and i == 0
+            else None
+        )
         try:
             if reply_to_message_id and i == 0:
                 last_msg = await bot.send_message(
                     chat_id=chat_id,
                     text=chunk,
                     parse_mode=ParseMode.HTML,
+                    reply_markup=reply_markup,
                     reply_parameters=ReplyParameters(
                         message_id=reply_to_message_id,
                         allow_sending_without_reply=True,
@@ -154,6 +443,7 @@ async def _send_text_chunks(
                     chat_id=chat_id,
                     text=chunk,
                     parse_mode=ParseMode.HTML,
+                    reply_markup=reply_markup,
                     message_thread_id=thread_id,
                 )
         except TelegramNetworkError:
@@ -167,11 +457,20 @@ async def _send_text_chunks(
             # content that was already delivered as HTML.
             remaining = "\n\n".join(chunks[i:])
             plain = html_mod.unescape(re.sub(r"<[^>]+>", "", remaining))
-            for pc in split_html_message(plain):
+            plain_chunks = split_html_message(plain)
+            for plain_i, pc in enumerate(plain_chunks):
+                fallback_markup = (
+                    inline_reply_markup
+                    if inline_reply_markup is not None and plain_i == len(plain_chunks) - 1
+                    else (reply_keyboard or build_main_reply_keyboard())
+                    if inline_reply_markup is None and i == 0 and plain_i == 0
+                    else None
+                )
                 last_msg = await bot.send_message(
                     chat_id=chat_id,
                     text=pc,
                     parse_mode=None,
+                    reply_markup=fallback_markup,
                     message_thread_id=thread_id,
                 )
             break
@@ -194,29 +493,21 @@ async def send_rich(
     clean_text = FILE_PATH_RE.sub("", text).strip()
     logger.debug("Sending rich text chars=%d files=%d", len(clean_text), len(file_paths))
 
-    button_markup = o.reply_markup if o.reply_markup is not None else extract_buttons(clean_text)[1]
-    last_msg: Message | None = None
-
+    if o.reply_markup is None:
+        clean_text, button_markup = extract_buttons(clean_text)
+    else:
+        clean_text = extract_buttons(clean_text)[0]
+        button_markup = o.reply_markup
     if clean_text:
-        last_msg = await _send_text_chunks(
+        await _send_text_chunks(
             bot,
             chat_id,
             clean_text,
             reply_to_message_id=o.reply_to_message_id,
+            reply_keyboard=o.reply_keyboard,
+            inline_reply_markup=button_markup,
             thread_id=o.thread_id,
         )
-
-    if button_markup is not None and last_msg is not None:
-        try:
-            await bot.edit_message_reply_markup(
-                chat_id=chat_id,
-                message_id=last_msg.message_id,
-                reply_markup=button_markup,
-            )
-        except TelegramNetworkError:
-            logger.debug("Network error attaching keyboard (likely shutdown)")
-        except TelegramBadRequest:
-            logger.warning("Failed to attach button keyboard in send_rich")
 
     for fp in file_paths:
         await send_file(

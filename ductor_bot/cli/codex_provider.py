@@ -19,6 +19,7 @@ from ductor_bot.cli.codex_events import (
     parse_codex_jsonl,
     parse_codex_stream_event,
 )
+from ductor_bot.cli.codex_flags import codex_sandbox_flags, with_codex_session_args
 from ductor_bot.cli.executor import (
     SubprocessResult,
     SubprocessSpec,
@@ -87,13 +88,16 @@ class CodexCLI(BaseCLI):
     def _sandbox_flags(self) -> list[str]:
         """Return sandbox/approval flags based on permission_mode."""
         cfg = self._config
-        if cfg.permission_mode == "bypassPermissions":
-            return ["--dangerously-bypass-approvals-and-sandbox"]
-        if cfg.sandbox_mode == "full-access":
-            return ["--sandbox", "danger-full-access"]
-        if cfg.sandbox_mode == "workspace-write":
-            return ["--full-auto"]
-        return ["--sandbox", cfg.sandbox_mode]
+        return codex_sandbox_flags(cfg.permission_mode, cfg.sandbox_mode)
+
+    def _session_flags(self) -> list[str]:
+        """Return flags required for every bot-managed Codex session."""
+        cfg = self._config
+        return with_codex_session_args(
+            list(cfg.cli_parameters),
+            permission_mode=cfg.permission_mode,
+            sandbox_mode=cfg.sandbox_mode,
+        )
 
     def _build_resume_command(
         self, final_prompt: str, session_id: str, *, json_output: bool
@@ -102,9 +106,9 @@ class CodexCLI(BaseCLI):
         cmd = [self._cli, "exec", "resume"]
         if json_output:
             cmd.append("--json")
-        cmd += self._sandbox_flags()
+        cmd += self._session_flags()
         cmd += ["--", session_id]
-        if not _IS_WINDOWS:
+        if not _IS_WINDOWS or self._config.visible_terminal:
             cmd.append(final_prompt)
         return cmd
 
@@ -125,7 +129,7 @@ class CodexCLI(BaseCLI):
         if json_output:
             cmd.append("--json")
         cmd += ["--color", "never"]
-        cmd += self._sandbox_flags()
+        cmd += self._session_flags()
         cmd.append("--skip-git-repo-check")
 
         if cfg.model:
@@ -137,13 +141,9 @@ class CodexCLI(BaseCLI):
         for img in cfg.images:
             cmd += ["--image", img]
 
-        # Add extra CLI parameters before the separator
-        if cfg.cli_parameters:
-            cmd.extend(cfg.cli_parameters)
-
-        # On Windows, .CMD wrappers mangle arguments with special characters.
-        # The prompt is passed via stdin instead (see send / send_streaming).
-        if not _IS_WINDOWS:
+        # Visible-terminal mode on Windows needs the prompt as a real argument,
+        # otherwise the child process waits on stdin inside the new console.
+        if not _IS_WINDOWS or cfg.visible_terminal:
             cmd.append("--")
             cmd.append(final_prompt)
         return cmd
@@ -172,7 +172,14 @@ class CodexCLI(BaseCLI):
         _log_cmd(exec_cmd)
         return await run_oneshot_subprocess(
             config=self._config,
-            spec=SubprocessSpec(exec_cmd, use_cwd, prompt, timeout_seconds, timeout_controller),
+            spec=SubprocessSpec(
+                exec_cmd,
+                use_cwd,
+                prompt,
+                timeout_seconds,
+                timeout_controller,
+                resume_session,
+            ),
             parse_output=self._parse_output,
             provider_label="Codex",
         )
@@ -209,7 +216,14 @@ class CodexCLI(BaseCLI):
 
         async for event in run_streaming_subprocess(
             config=self._config,
-            spec=SubprocessSpec(exec_cmd, use_cwd, prompt, timeout_seconds, timeout_controller),
+            spec=SubprocessSpec(
+                exec_cmd,
+                use_cwd,
+                prompt,
+                timeout_seconds,
+                timeout_controller,
+                resume_session,
+            ),
             line_handler=line_handler,
             provider_label="Codex",
             post_handler=post_handler,

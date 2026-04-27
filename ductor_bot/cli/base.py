@@ -27,9 +27,10 @@ _IS_WINDOWS = sys.platform == "win32"
 
 def _win_feed_stdin(process: asyncio.subprocess.Process, data: str) -> None:
     """Write prompt to stdin and close on Windows; no-op on POSIX."""
-    if _IS_WINDOWS and process.stdin is not None:
-        process.stdin.write(data.encode())
-        process.stdin.close()
+    writer = getattr(process, "stdin", None)
+    if _IS_WINDOWS and writer is not None:
+        writer.write(data.encode())
+        writer.close()
 
 
 async def _feed_stdin_and_close(
@@ -73,6 +74,7 @@ class CLIConfig:
     """Configuration for any CLI wrapper."""
 
     provider: str = "claude"
+    ductor_home: str | Path = "."
     working_dir: str | Path = "."
     model: str | None = None
     system_prompt: str | None = None
@@ -83,6 +85,8 @@ class CLIConfig:
     disallowed_tools: list[str] = field(default_factory=list)
     permission_mode: str = "bypassPermissions"
     docker_container: str = ""
+    visible_terminal: bool = False
+    codex_backend: str = "exec"
     # Codex-specific fields (ignored by Claude provider):
     sandbox_mode: str = "read-only"
     images: list[str] = field(default_factory=list)

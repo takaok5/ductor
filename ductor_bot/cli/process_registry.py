@@ -27,6 +27,13 @@ class TrackedProcess:
     chat_id: int
     label: str
     topic_id: int | None = None
+    provider: str = ""
+    model: str = ""
+    cwd: str | None = None
+    resume_session: str | None = None
+    visible: bool = False
+    busy: bool = True
+    persistent: bool = False
     registered_at: float = field(default_factory=time.time)
 
 
@@ -45,13 +52,20 @@ class ProcessRegistry:
         # list.append() pair is atomic under the GIL.
         self._kill_lock: asyncio.Lock = asyncio.Lock()
 
-    def register(
+    def register(  # noqa: PLR0913
         self,
         chat_id: int,
         process: asyncio.subprocess.Process,
         label: str,
         *,
         topic_id: int | None = None,
+        provider: str = "",
+        model: str = "",
+        cwd: str | None = None,
+        resume_session: str | None = None,
+        visible: bool = False,
+        busy: bool = True,
+        persistent: bool = False,
     ) -> TrackedProcess:
         """Register a subprocess. Returns the tracking handle.
 
@@ -66,6 +80,13 @@ class ProcessRegistry:
             chat_id=chat_id,
             label=label,
             topic_id=topic_id,
+            provider=provider,
+            model=model,
+            cwd=cwd,
+            resume_session=resume_session,
+            visible=visible,
+            busy=busy,
+            persistent=persistent,
         )
         self._processes.setdefault(chat_id, []).append(tracked)
         logger.debug(
@@ -81,10 +102,10 @@ class ProcessRegistry:
         entries = self._processes.get(tracked.chat_id)
         if entries is None:
             return
-        try:
-            entries.remove(tracked)
-        except ValueError:
+        index = next((i for i, entry in enumerate(entries) if entry is tracked), None)
+        if index is None:
             return
+        entries.pop(index)
         if not entries:
             del self._processes[tracked.chat_id]
         logger.debug(
@@ -94,19 +115,52 @@ class ProcessRegistry:
             tracked.process.pid,
         )
 
-    async def kill_all(self, chat_id: int) -> int:
-        """Kill every active process for *chat_id*. Returns count killed."""
-        self._aborted.add(chat_id)
-        entries = self._processes.pop(chat_id, [])
+    async def kill_all(
+        self,
+        chat_id: int,
+        *,
+        topic_id: int | None = None,
+        include_persistent: bool = False,
+    ) -> int:
+        """Kill active non-persistent processes for *chat_id*.
+
+        Persistent entries are visible terminal owners.  A normal ``/stop``
+        should cancel the bot-owned turn without closing the user's terminal.
+        Shutdown paths can pass ``include_persistent=True``.
+        """
+        if topic_id is None:
+            self._aborted.add(chat_id)
+        entries = self._processes.get(chat_id, [])
         if not entries:
             return 0
-        return await _kill_processes(entries)
+
+        def matches_scope(entry: TrackedProcess) -> bool:
+            return topic_id is None or entry.topic_id == topic_id
+
+        to_kill = [
+            e
+            for e in entries
+            if matches_scope(e)
+            and e.process.returncode is None
+            and (include_persistent or not e.persistent)
+        ]
+        keep = [
+            e
+            for e in entries
+            if not matches_scope(e)
+            or (e.process.returncode is None and e.persistent and not include_persistent)
+        ]
+        if keep:
+            self._processes[chat_id] = keep
+        else:
+            self._processes.pop(chat_id, None)
+        return await _kill_processes(to_kill)
 
     async def kill_all_active(self) -> int:
         """Kill active processes across all chats. Returns total count killed."""
         total = 0
         for chat_id in list(self._processes):
-            total += await self.kill_all(chat_id)
+            total += await self.kill_all(chat_id, include_persistent=True)
         return total
 
     def was_aborted(self, chat_id: int) -> bool:
@@ -133,8 +187,57 @@ class ProcessRegistry:
         """
         entries = self._processes.get(chat_id, [])
         if topic_id is not None:
-            return any(e.process.returncode is None and e.topic_id == topic_id for e in entries)
-        return any(e.process.returncode is None for e in entries)
+            return any(
+                e.process.returncode is None and e.topic_id == topic_id and e.busy for e in entries
+            )
+        return any(e.process.returncode is None and e.busy for e in entries)
+
+    def list_active(
+        self,
+        chat_id: int | None = None,
+        topic_id: int | None = None,
+    ) -> list[TrackedProcess]:
+        """Return active tracked processes, optionally filtered by chat/topic."""
+        entries: list[TrackedProcess] = []
+        sources = (
+            self._processes.get(chat_id, []) if chat_id is not None else [e for vals in self._processes.values() for e in vals]
+        )
+        for tracked in sources:
+            if tracked.process.returncode is not None:
+                continue
+            if topic_id is not None and tracked.topic_id != topic_id:
+                continue
+            entries.append(tracked)
+        return sorted(entries, key=lambda e: e.registered_at)
+
+    def mark_busy(  # noqa: PLR0913
+        self,
+        tracked: TrackedProcess,
+        *,
+        label: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        cwd: str | None = None,
+        resume_session: str | None = None,
+    ) -> None:
+        """Mark a tracked process as busy and update its metadata."""
+        tracked.busy = True
+        if label is not None:
+            tracked.label = label
+        if provider is not None:
+            tracked.provider = provider
+        if model is not None:
+            tracked.model = model
+        if cwd is not None:
+            tracked.cwd = cwd
+        if resume_session is not None:
+            tracked.resume_session = resume_session
+
+    def mark_idle(self, tracked: TrackedProcess, *, resume_session: str | None = None) -> None:
+        """Mark a tracked process as idle without unregistering it."""
+        tracked.busy = False
+        if resume_session is not None:
+            tracked.resume_session = resume_session
 
     async def kill_by_label(self, chat_id: int, label: str) -> int:
         """Kill processes matching *label* for *chat_id*. Returns count killed."""
@@ -171,6 +274,8 @@ class ProcessRegistry:
         for tracked in entries:
             if tracked.process.returncode is not None:
                 continue
+            if not tracked.busy:
+                continue
             interrupt_process(tracked.process.pid)
             logger.debug(
                 "SIGINT sent: pid=%s label=%s chat=%d",
@@ -191,6 +296,8 @@ class ProcessRegistry:
             for entries in self._processes.values():
                 for tracked in entries:
                     if tracked.process.returncode is not None:
+                        continue
+                    if tracked.persistent:
                         continue
                     age = now - tracked.registered_at
                     if age > max_age_seconds:

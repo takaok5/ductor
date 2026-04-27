@@ -12,7 +12,9 @@ from ductor_bot.background import (
     BackgroundSubmit,
     BackgroundTask,
 )
-from ductor_bot.cli.process_registry import ProcessRegistry
+from ductor_bot.cli.base import CLIConfig
+from ductor_bot.cli.interactive_terminal import InteractiveTerminal, ensure_interactive_terminal
+from ductor_bot.cli.process_registry import ProcessRegistry, TrackedProcess
 from ductor_bot.cli.service import CLIService, CLIServiceConfig
 from ductor_bot.config import AgentConfig
 from ductor_bot.cron.manager import CronManager
@@ -26,15 +28,25 @@ from ductor_bot.errors import (
 )
 from ductor_bot.infra.docker import DockerManager
 from ductor_bot.infra.inflight import InflightTracker
+from ductor_bot.orchestrator.activity_log import ActivityLog
 from ductor_bot.orchestrator.commands import (
+    cmd_active,
+    cmd_activity,
+    cmd_attach,
+    cmd_control,
     cmd_cron,
+    cmd_detach,
     cmd_diagnose,
+    cmd_files,
     cmd_memory,
     cmd_model,
+    cmd_repo,
+    cmd_repos,
     cmd_reset,
     cmd_sessions,
     cmd_status,
     cmd_tasks,
+    cmd_terminal,
     cmd_upgrade,
 )
 from ductor_bot.orchestrator.directives import parse_directives
@@ -67,6 +79,7 @@ from ductor_bot.workspace.paths import DuctorPaths
 if TYPE_CHECKING:
     from ductor_bot.background import BackgroundObserver
     from ductor_bot.bus.bus import MessageBus
+    from ductor_bot.bus.lock_pool import LockPool
     from ductor_bot.config import ModelRegistry
     from ductor_bot.multiagent.bus import AsyncInterAgentResult
     from ductor_bot.multiagent.supervisor import AgentSupervisor
@@ -89,6 +102,8 @@ class NamedSessionRequest:
     thread_id: int | None
     provider_override: str | None = None
     model_override: str | None = None
+    repo_name: str | None = None
+    repo_path: str | None = None
 
 
 @dataclass(slots=True)
@@ -133,8 +148,10 @@ class Orchestrator:
         self._sessions = SessionManager(paths.sessions_path, config)
         self._named_sessions = NamedSessionRegistry(paths.named_sessions_path)
         self._process_registry = ProcessRegistry()
+        self._activity_log = ActivityLog(limit=config.mobile_control.activity_limit)
         self._cli_service = CLIService(
             config=CLIServiceConfig(
+                ductor_home=str(paths.ductor_home),
                 working_dir=str(paths.workspace),
                 default_model=config.model,
                 provider=config.provider,
@@ -142,6 +159,8 @@ class Orchestrator:
                 max_budget_usd=config.max_budget_usd,
                 permission_mode=config.permission_mode,
                 reasoning_effort=config.reasoning_effort,
+                visible_terminal=config.execution.visible_terminal,
+                codex_backend=config.execution.codex_backend,
                 gemini_api_key=config.gemini_api_key,
                 docker_container=docker_container,
                 claude_cli_parameters=tuple(config.cli_parameters.claude),
@@ -198,6 +217,7 @@ class Orchestrator:
             self._hook_registry.register(build_memory_reflection_hook(config.memory_reflection))
         self._supervisor: AgentSupervisor | None = None  # Set by AgentSupervisor after creation
         self._task_hub: TaskHub | None = None  # Set by supervisor or __main__.py
+        self._lock_pool: LockPool | None = None
         self._command_registry = CommandRegistry()
         self._register_commands()
 
@@ -240,6 +260,11 @@ class Orchestrator:
     def process_registry(self) -> ProcessRegistry:
         """Public access to the process registry."""
         return self._process_registry
+
+    @property
+    def activity_log(self) -> ActivityLog:
+        """Public access to the mobile activity feed."""
+        return self._activity_log
 
     @property
     def bg_observer(self) -> BackgroundObserver | None:
@@ -409,8 +434,21 @@ class Orchestrator:
         # /stop is handled entirely by the Middleware abort path (before the lock)
         # and never reaches the orchestrator command registry.
         reg.register_async("/status", cmd_status)
+        reg.register_async("/control", cmd_control)
+        reg.register_async("/files", cmd_files)
+        reg.register_async("/activity", cmd_activity)
+        reg.register_async("/active", cmd_active)
         reg.register_async("/model", cmd_model)
         reg.register_async("/model ", cmd_model)
+        reg.register_async("/attach", cmd_attach)
+        reg.register_async("/attach ", cmd_attach)
+        reg.register_async("/detach", cmd_detach)
+        reg.register_async("/terminal", cmd_terminal)
+        reg.register_async("/repo", cmd_repo)
+        reg.register_async("/repo ", cmd_repo)
+        reg.register_async("/repos", cmd_repos)
+        reg.register_async("/projects", cmd_repo)
+        reg.register_async("/projects ", cmd_repo)
         reg.register_async("/memory", cmd_memory)
         reg.register_async("/cron", cmd_cron)
         reg.register_async("/diagnose", cmd_diagnose)
@@ -496,6 +534,7 @@ class Orchestrator:
         """Wire all observer result callbacks to the message bus."""
         self._observers.wire_to_bus(bus, wake_handler=wake_handler)
         bus.set_injector(self)
+        self._lock_pool = bus.lock_pool
         # Share the bus lock pool with MemoryFlusher so silent flush / compact
         # turns serialize against concurrent user turns on the same SessionKey.
         if self._memory_flusher is not None:
@@ -532,7 +571,20 @@ class Orchestrator:
                 request.provider_override
             )
 
-        ns = self._named_sessions.create(chat_id, provider_name, model_name, prompt)
+        active_session = self._sessions.peek_active(
+            SessionKey(chat_id=chat_id, topic_id=request.thread_id)
+        )
+        repo_name = request.repo_name or (active_session.repo_name if active_session is not None else None)
+        repo_path = request.repo_path or (active_session.repo_path if active_session is not None else None)
+
+        ns = self._named_sessions.create(
+            chat_id,
+            provider_name,
+            model_name,
+            prompt,
+            repo_name=repo_name or "",
+            repo_path=repo_path or "",
+        )
         exec_config = resolve_cli_config(self._config, self._observers.codex_cache)
         sub = BackgroundSubmit(
             chat_id=chat_id,
@@ -542,6 +594,7 @@ class Orchestrator:
             session_name=ns.name,
             provider_override=provider_name,
             model_override=model_name,
+            working_dir_override=ns.repo_path,
         )
         task_id = self._observers.background.submit(sub, exec_config)
         return task_id, ns.name
@@ -583,6 +636,7 @@ class Orchestrator:
             resume_session_id=ns.session_id,
             provider_override=ns.provider,
             model_override=ns.model,
+            working_dir_override=ns.repo_path,
         )
         return self._observers.background.submit(sub, exec_config)
 
@@ -630,6 +684,41 @@ class Orchestrator:
         """Check if a chat has active CLI processes."""
         return self._process_registry.has_active(chat_id, topic_id)
 
+    def list_active_processes(
+        self,
+        chat_id: int | None = None,
+        topic_id: int | None = None,
+    ) -> list[TrackedProcess]:
+        """Return active tracked CLI processes, optionally filtered by chat/topic."""
+        return self._process_registry.list_active(chat_id, topic_id)
+
+    async def ensure_session_terminal(
+        self,
+        key: SessionKey,
+        *,
+        provider: str,
+        model: str,
+        session_id: str,
+        cwd: str | None,
+    ) -> InteractiveTerminal | None:
+        """Ensure a real interactive terminal exists for this session."""
+        cli_config = CLIConfig(
+            provider=provider,
+            ductor_home=str(self._paths.ductor_home),
+            working_dir=cwd or str(self._paths.workspace),
+            model=model,
+            permission_mode=self._config.permission_mode,
+            reasoning_effort=self._config.reasoning_effort,
+            visible_terminal=self._config.execution.visible_terminal,
+            codex_backend=self._config.execution.codex_backend,
+            cli_parameters=list(getattr(self._config.cli_parameters, provider, [])),
+            process_registry=self._process_registry,
+            chat_id=key.chat_id,
+            topic_id=key.topic_id,
+            process_label=f"terminal:{provider}",
+        )
+        return await ensure_interactive_terminal(cli_config, session_id=session_id)
+
     async def _ensure_docker(self) -> None:
         """Health-check Docker before CLI calls; auto-recover or fall back."""
         from ductor_bot.orchestrator.lifecycle import ensure_docker
@@ -654,11 +743,13 @@ class Orchestrator:
                 "max_budget_usd",
                 "permission_mode",
                 "reasoning_effort",
+                "execution",
                 "cli_parameters",
             )
         ):
             self._cli_service.update_config(
                 CLIServiceConfig(
+                    ductor_home=str(self._paths.ductor_home),
                     working_dir=str(self._paths.workspace),
                     default_model=config.model,
                     provider=config.provider,
@@ -666,6 +757,8 @@ class Orchestrator:
                     max_budget_usd=config.max_budget_usd,
                     permission_mode=config.permission_mode,
                     reasoning_effort=config.reasoning_effort,
+                    visible_terminal=config.execution.visible_terminal,
+                    codex_backend=config.execution.codex_backend,
                     gemini_api_key=config.gemini_api_key,
                     docker_container=self._cli_service._config.docker_container,
                     claude_cli_parameters=tuple(config.cli_parameters.claude),
@@ -742,6 +835,12 @@ class Orchestrator:
         """Execute *prompt* in the active session (fulfils ``SessionInjector`` protocol)."""
         from ductor_bot.orchestrator.injection import _inject_prompt
 
+        key = SessionKey(transport=transport, chat_id=chat_id, topic_id=topic_id)
+        if self._lock_pool is not None and not self._lock_pool.is_locked(key.lock_key):
+            async with self._lock_pool.get(key.lock_key):
+                return await _inject_prompt(
+                    self, prompt, chat_id, label, topic_id=topic_id, transport=transport
+                )
         return await _inject_prompt(
             self, prompt, chat_id, label, topic_id=topic_id, transport=transport
         )

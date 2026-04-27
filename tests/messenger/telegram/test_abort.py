@@ -6,7 +6,7 @@ import pytest
 
 
 class TestIsAbortTrigger:
-    """Test bare-word abort detection."""
+    """Test that bare words are not destructive controls."""
 
     @pytest.mark.parametrize(
         "word",
@@ -15,7 +15,7 @@ class TestIsAbortTrigger:
     def test_english_abort_words(self, word: str) -> None:
         from ductor_bot.messenger.telegram.abort import is_abort_trigger
 
-        assert is_abort_trigger(word) is True
+        assert is_abort_trigger(word) is False
 
     @pytest.mark.parametrize("word", ["esc", "interrupt"])
     def test_interrupt_words_not_abort(self, word: str) -> None:
@@ -28,18 +28,18 @@ class TestIsAbortTrigger:
     def test_german_abort_words(self, word: str) -> None:
         from ductor_bot.messenger.telegram.abort import is_abort_trigger
 
-        assert is_abort_trigger(word) is True
+        assert is_abort_trigger(word) is False
 
     def test_case_insensitive(self) -> None:
         from ductor_bot.messenger.telegram.abort import is_abort_trigger
 
-        assert is_abort_trigger("STOP") is True
-        assert is_abort_trigger("Cancel") is True
+        assert is_abort_trigger("STOP") is False
+        assert is_abort_trigger("Cancel") is False
 
     def test_whitespace_stripped(self) -> None:
         from ductor_bot.messenger.telegram.abort import is_abort_trigger
 
-        assert is_abort_trigger("  stop  ") is True
+        assert is_abort_trigger("  stop  ") is False
 
     def test_multi_word_not_trigger(self) -> None:
         from ductor_bot.messenger.telegram.abort import is_abort_trigger
@@ -58,7 +58,7 @@ class TestIsAbortTrigger:
 
 
 class TestIsAbortMessage:
-    """Test /stop command + bare-word detection."""
+    """Test explicit /stop command detection."""
 
     def test_stop_command(self) -> None:
         from ductor_bot.messenger.telegram.abort import is_abort_message
@@ -73,17 +73,23 @@ class TestIsAbortMessage:
     def test_stop_command_with_bot_mention(self) -> None:
         from ductor_bot.messenger.telegram.abort import is_abort_message
 
-        assert is_abort_message("/stop@ductor_bot") is True
+        assert is_abort_message("/stop@ductor_bot", "ductor_bot") is True
+
+    def test_stop_command_with_other_bot_mention(self) -> None:
+        from ductor_bot.messenger.telegram.abort import is_abort_message
+
+        assert is_abort_message("/stop@other_bot", "ductor_bot") is False
+        assert is_abort_message("/stop@other_bot") is False
 
     def test_stop_command_with_whitespace(self) -> None:
         from ductor_bot.messenger.telegram.abort import is_abort_message
 
         assert is_abort_message("  /stop  ") is True
 
-    def test_bare_word_abort(self) -> None:
+    def test_bare_word_not_abort(self) -> None:
         from ductor_bot.messenger.telegram.abort import is_abort_message
 
-        assert is_abort_message("abort") is True
+        assert is_abort_message("abort") is False
 
     def test_regular_message_not_abort(self) -> None:
         from ductor_bot.messenger.telegram.abort import is_abort_message
@@ -103,7 +109,7 @@ class TestIsAbortMessage:
 
 
 class TestIsAbortAllTrigger:
-    """Test multi-word 'stop all' detection."""
+    """Test that bare phrases are not destructive controls."""
 
     @pytest.mark.parametrize(
         "phrase",
@@ -112,18 +118,18 @@ class TestIsAbortAllTrigger:
     def test_abort_all_phrases(self, phrase: str) -> None:
         from ductor_bot.messenger.telegram.abort import is_abort_all_trigger
 
-        assert is_abort_all_trigger(phrase) is True
+        assert is_abort_all_trigger(phrase) is False
 
     def test_case_insensitive(self) -> None:
         from ductor_bot.messenger.telegram.abort import is_abort_all_trigger
 
-        assert is_abort_all_trigger("STOP ALL") is True
-        assert is_abort_all_trigger("Cancel All") is True
+        assert is_abort_all_trigger("STOP ALL") is False
+        assert is_abort_all_trigger("Cancel All") is False
 
     def test_whitespace_stripped(self) -> None:
         from ductor_bot.messenger.telegram.abort import is_abort_all_trigger
 
-        assert is_abort_all_trigger("  stop all  ") is True
+        assert is_abort_all_trigger("  stop all  ") is False
 
     def test_single_word_not_trigger(self) -> None:
         from ductor_bot.messenger.telegram.abort import is_abort_all_trigger
@@ -137,7 +143,7 @@ class TestIsAbortAllTrigger:
 
 
 class TestIsAbortAllMessage:
-    """Test /stop_all command + phrase detection."""
+    """Test explicit /stop_all command detection."""
 
     def test_stop_all_command(self) -> None:
         from ductor_bot.messenger.telegram.abort import is_abort_all_message
@@ -152,12 +158,18 @@ class TestIsAbortAllMessage:
     def test_stop_all_command_with_bot_mention(self) -> None:
         from ductor_bot.messenger.telegram.abort import is_abort_all_message
 
-        assert is_abort_all_message("/stop_all@ductor_bot") is True
+        assert is_abort_all_message("/stop_all@ductor_bot", "ductor_bot") is True
 
-    def test_bare_phrase_abort_all(self) -> None:
+    def test_stop_all_command_with_other_bot_mention(self) -> None:
         from ductor_bot.messenger.telegram.abort import is_abort_all_message
 
-        assert is_abort_all_message("stop all") is True
+        assert is_abort_all_message("/stop_all@other_bot", "ductor_bot") is False
+        assert is_abort_all_message("/stop_all@other_bot") is False
+
+    def test_bare_phrase_not_abort_all(self) -> None:
+        from ductor_bot.messenger.telegram.abort import is_abort_all_message
+
+        assert is_abort_all_message("stop all") is False
 
     def test_regular_message_not_abort_all(self) -> None:
         from ductor_bot.messenger.telegram.abort import is_abort_all_message

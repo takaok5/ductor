@@ -99,9 +99,12 @@ class CLIServiceConfig:
     max_turns: int | None
     max_budget_usd: float | None
     permission_mode: str
+    ductor_home: str = "~/.ductor"
     reasoning_effort: str = "medium"
     gemini_api_key: str | None = None
     docker_container: str = ""
+    visible_terminal: bool = False
+    codex_backend: str = "exec"
     claude_cli_parameters: tuple[str, ...] = ()
     codex_cli_parameters: tuple[str, ...] = ()
     gemini_cli_parameters: tuple[str, ...] = ()
@@ -334,7 +337,8 @@ class CLIService:
         return create_cli(
             CLIConfig(
                 provider=provider,
-                working_dir=self._config.working_dir,
+                ductor_home=self._config.ductor_home,
+                working_dir=request.working_dir_override or self._config.working_dir,
                 model=model,
                 system_prompt=request.system_prompt,
                 append_system_prompt=request.append_system_prompt,
@@ -344,6 +348,8 @@ class CLIService:
                 reasoning_effort=self._config.reasoning_effort,
                 gemini_api_key=self._config.gemini_api_key,
                 docker_container=self._config.docker_container,
+                visible_terminal=self._config.visible_terminal,
+                codex_backend=self._config.codex_backend,
                 process_registry=self._process_registry,
                 chat_id=request.chat_id,
                 topic_id=request.topic_id,

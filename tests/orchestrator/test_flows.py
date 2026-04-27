@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -145,6 +145,88 @@ async def test_normal_model_override(orch: Orchestrator) -> None:
 
     request = mock_execute.call_args[0][0]
     assert request.model_override == "sonnet"
+
+
+async def test_normal_opens_interactive_terminal_when_enabled(orch: Orchestrator) -> None:
+    orch._config.execution.visible_terminal = True
+    mock_execute = AsyncMock(return_value=_mock_response(session_id="sess-123"))
+    ensure_terminal = AsyncMock(return_value=MagicMock(process=MagicMock(pid=999)))
+    object.__setattr__(orch._cli_service, "execute", mock_execute)
+    object.__setattr__(orch, "ensure_session_terminal", ensure_terminal)
+
+    await normal(orch, SessionKey(chat_id=1), "Hello")
+
+    ensure_terminal.assert_awaited_once()
+    session = await orch._sessions.get_active(SessionKey(chat_id=1))
+    assert session is not None
+    assert session.attached_label == "terminal:claude"
+    assert session.attached_pid == 999
+
+
+async def test_normal_reuses_external_terminal_instead_of_opening_fork(
+    orch: Orchestrator,
+) -> None:
+    from ductor_bot.orchestrator.selectors.external_sessions import ExternalSessionSuggestion
+
+    orch._config.provider = "codex"
+    orch._config.model = "gpt-5.5"
+    orch._config.execution.visible_terminal = True
+    await orch._sessions.set_repo(SessionKey(chat_id=1), "formazione", "C:/FORMAZIONE_APP")
+    mock_execute = AsyncMock(return_value=_mock_response(session_id="codex-sess-123"))
+    ensure_terminal = AsyncMock(return_value=MagicMock(process=MagicMock(pid=999)))
+    object.__setattr__(orch._cli_service, "execute", mock_execute)
+    object.__setattr__(orch, "ensure_session_terminal", ensure_terminal)
+    suggestion = ExternalSessionSuggestion(
+        provider="codex",
+        session_id="codex-sess-123",
+        cwd="C:/UNREGISTERED_APP",
+        model="gpt-5.5",
+        pid=1234,
+    )
+
+    with patch(
+        "ductor_bot.orchestrator.flows.find_external_session",
+        new=AsyncMock(return_value=suggestion),
+    ):
+        await normal(orch, SessionKey(chat_id=1), "Hello", model_override="gpt-5.5")
+
+    ensure_terminal.assert_not_awaited()
+    session = await orch._sessions.get_active(SessionKey(chat_id=1))
+    assert session is not None
+    assert session.attached_label == "external:codex"
+    assert session.attached_pid == 1234
+    assert session.repo_name == "UNREGISTERED_APP"
+    assert session.repo_path == "C:/UNREGISTERED_APP"
+
+
+async def test_streaming_opens_interactive_terminal_when_enabled(orch: Orchestrator) -> None:
+    orch._config.execution.visible_terminal = True
+    mock_streaming = AsyncMock(return_value=_mock_response(session_id="sess-456"))
+    ensure_terminal = AsyncMock(return_value=MagicMock(process=MagicMock(pid=1001)))
+    object.__setattr__(orch._cli_service, "execute_streaming", mock_streaming)
+    object.__setattr__(orch, "ensure_session_terminal", ensure_terminal)
+
+    await normal_streaming(orch, SessionKey(chat_id=1), "Hello")
+
+    ensure_terminal.assert_awaited_once()
+    session = await orch._sessions.get_active(SessionKey(chat_id=1))
+    assert session is not None
+    assert session.attached_label == "terminal:claude"
+    assert session.attached_pid == 1001
+
+
+async def test_normal_uses_selected_repo_as_working_directory(orch: Orchestrator) -> None:
+    repo_dir = orch.paths.ductor_home / "workspace" / "formazione"
+    repo_dir.mkdir(parents=True)
+    await orch._sessions.set_repo(SessionKey(chat_id=1), "formazione", str(repo_dir))
+
+    mock_execute = AsyncMock(return_value=_mock_response())
+    object.__setattr__(orch._cli_service, "execute", mock_execute)
+
+    await normal(orch, SessionKey(chat_id=1), "Hello")
+
+    request = mock_execute.call_args[0][0]
+    assert request.working_dir_override == str(repo_dir)
 
 
 async def test_normal_sigkill_recovers_once_then_succeeds(orch: Orchestrator) -> None:

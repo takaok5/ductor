@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from ductor_bot.config import (
     AgentConfig,
     DockerConfig,
+    ExecutionConfig,
     MemoryCompactionConfig,
     MemoryFlushConfig,
     MemoryReflectionConfig,
@@ -16,6 +17,7 @@ from ductor_bot.config import (
     deep_merge_config,
     reset_gemini_models,
 )
+from ductor_bot.infra.platform import process_creation_flags
 
 # -- AgentConfig defaults --
 
@@ -55,6 +57,11 @@ def test_agent_config_docker_defaults() -> None:
     cfg = AgentConfig()
     assert cfg.docker.enabled is False
     assert cfg.docker.image_name == "ductor-sandbox"
+
+
+def test_agent_config_execution_defaults() -> None:
+    cfg = AgentConfig()
+    assert cfg.execution.visible_terminal is False
 
 
 def test_agent_config_rejects_invalid_types() -> None:
@@ -134,6 +141,26 @@ def test_docker_config_fields() -> None:
     d = DockerConfig(enabled=True, image_name="custom")
     assert d.enabled is True
     assert d.image_name == "custom"
+
+
+def test_execution_config_fields() -> None:
+    e = ExecutionConfig(visible_terminal=True)
+    assert e.visible_terminal is True
+
+
+def test_process_creation_flags_headless_non_windows() -> None:
+    assert process_creation_flags(visible_terminal=False) in (0, process_creation_flags())
+
+
+def test_process_creation_flags_visible_terminal_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    monkeypatch.setattr("ductor_bot.infra.platform.sys.platform", "win32")
+    monkeypatch.setattr(subprocess, "CREATE_NEW_CONSOLE", 16, raising=False)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 128, raising=False)
+
+    assert process_creation_flags(visible_terminal=True) == 16
+    assert process_creation_flags(visible_terminal=False) == 128
 
 
 # -- AgentConfig transports normalization --

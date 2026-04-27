@@ -26,7 +26,7 @@ from ductor_bot.text.response_format import normalize_tool_name
 
 if TYPE_CHECKING:
     from aiogram import Bot
-    from aiogram.types import Message
+    from aiogram.types import Message, ReplyKeyboardMarkup
 
     from ductor_bot.config import StreamingConfig
 
@@ -62,11 +62,13 @@ class StreamEditor:
         chat_id: int,
         *,
         reply_to: Message | None = None,
+        reply_keyboard: ReplyKeyboardMarkup | None = None,
         thread_id: int | None = None,
     ) -> None:
         self._bot = bot
         self._chat_id = chat_id
         self._reply_to = reply_to
+        self._reply_keyboard = reply_keyboard
         self._thread_id = thread_id
         self._messages_sent = 0
         self._last_msg: Message | None = None
@@ -126,12 +128,17 @@ class StreamEditor:
 
         try:
             if self._messages_sent == 0 and self._reply_to:
-                msg = await self._reply_to.answer(display, parse_mode=parse_mode)
+                msg = await self._reply_to.answer(
+                    display,
+                    parse_mode=parse_mode,
+                    reply_markup=self._reply_keyboard,
+                )
             else:
                 msg = await self._bot.send_message(
                     chat_id=self._chat_id,
                     text=display,
                     parse_mode=parse_mode,
+                    reply_markup=(self._reply_keyboard if self._messages_sent == 0 else None),
                     message_thread_id=self._thread_id,
                 )
             self._last_msg = msg
@@ -145,12 +152,13 @@ class StreamEditor:
                 logger.exception("Failed to send stream chunk even as plain text")
 
 
-def create_stream_editor(
+def create_stream_editor(  # noqa: PLR0913
     bot: Bot,
     chat_id: int,
     *,
     reply_to: Message | None = None,
     cfg: StreamingConfig | None = None,
+    reply_keyboard: ReplyKeyboardMarkup | None = None,
     thread_id: int | None = None,
 ) -> StreamEditorProtocol:
     """Create the appropriate stream editor based on config."""
@@ -158,7 +166,13 @@ def create_stream_editor(
 
     c = cfg or StreamingConfig()
     if c.append_mode:
-        return StreamEditor(bot, chat_id, reply_to=reply_to, thread_id=thread_id)
+        return StreamEditor(
+            bot,
+            chat_id,
+            reply_to=reply_to,
+            reply_keyboard=reply_keyboard,
+            thread_id=thread_id,
+        )
     from ductor_bot.messenger.telegram.edit_streaming import EditStreamEditor
 
     return EditStreamEditor(
@@ -166,5 +180,6 @@ def create_stream_editor(
         chat_id,
         reply_to=reply_to,
         cfg=c,
+        reply_keyboard=reply_keyboard,
         thread_id=thread_id,
     )

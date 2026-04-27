@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
 
 
 class TestSendRich:
@@ -21,6 +22,8 @@ class TestSendRich:
         call_kwargs = bot.send_message.call_args.kwargs
         assert call_kwargs["chat_id"] == 1
         assert "Hello world" in call_kwargs["text"]
+        assert isinstance(call_kwargs["reply_markup"], ReplyKeyboardMarkup)
+        assert call_kwargs["reply_markup"].keyboard[0][0].text == "Control Panel"
 
     async def test_file_tags_extracted_and_sent(self, tmp_path: Path) -> None:
         from ductor_bot.messenger.telegram.sender import SendRichOpts, send_rich
@@ -93,8 +96,9 @@ class TestSendRichButtons:
         bot.edit_message_reply_markup = AsyncMock()
 
         await send_rich(bot, 1, "Pick:\n\n[button:Yes] [button:No]")
-        bot.edit_message_reply_markup.assert_called_once()
-        markup = bot.edit_message_reply_markup.call_args.kwargs["reply_markup"]
+        bot.edit_message_reply_markup.assert_not_called()
+        markup = bot.send_message.call_args.kwargs["reply_markup"]
+        assert isinstance(markup, InlineKeyboardMarkup)
         assert len(markup.inline_keyboard) == 1
         assert markup.inline_keyboard[0][0].text == "Yes"
         assert markup.inline_keyboard[0][1].text == "No"
@@ -137,8 +141,319 @@ class TestSendRichButtons:
         await send_rich(
             bot, 1, "X\n[button:Ok]", SendRichOpts(reply_to_message_id=reply_msg.message_id)
         )
-        bot.edit_message_reply_markup.assert_called_once()
-        assert bot.edit_message_reply_markup.call_args.kwargs["message_id"] == 77
+        bot.edit_message_reply_markup.assert_not_called()
+        assert isinstance(bot.send_message.call_args.kwargs["reply_markup"], InlineKeyboardMarkup)
+        assert bot.send_message.call_args.kwargs["reply_parameters"].message_id == 99
+
+    async def test_send_rich_prefers_inline_markup_over_reply_keyboard(self) -> None:
+        from ductor_bot.messenger.telegram.sender import (
+            SendRichOpts,
+            build_main_reply_keyboard,
+            send_rich,
+        )
+
+        bot = MagicMock()
+        bot.send_message = AsyncMock()
+        bot.edit_message_reply_markup = AsyncMock()
+        inline = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="Pick", callback_data="pick")]]
+        )
+        reply_keyboard = build_main_reply_keyboard()
+
+        await send_rich(
+            bot,
+            1,
+            "Choose",
+            SendRichOpts(reply_markup=inline, reply_keyboard=reply_keyboard),
+        )
+
+        bot.edit_message_reply_markup.assert_not_called()
+        assert bot.send_message.call_args.kwargs["reply_markup"] is inline
+
+
+class TestReplyKeyboard:
+    def test_contextual_keyboard_is_stable_even_with_repo_and_attachment(self) -> None:
+        from ductor_bot.messenger.telegram.sender import (
+            ReplyKeyboardState,
+            build_main_reply_keyboard,
+        )
+
+        markup = build_main_reply_keyboard(
+            ReplyKeyboardState(
+                repo_name="formazione",
+                branch_name="feature/mobile-indicators",
+                model_name="gpt-5.5",
+                attached_label="terminal:codex",
+            )
+        )
+
+        assert [button.text for button in markup.keyboard[0]] == [
+            "Control Panel",
+            "Active Runs",
+            "Files",
+        ]
+        assert [button.text for button in markup.keyboard[1]] == ["Terminal", "Help", "/stop_all"]
+
+    def test_busy_keyboard_keeps_mobile_control_rows_stable(self) -> None:
+        from ductor_bot.messenger.telegram.sender import (
+            ReplyKeyboardState,
+            build_main_reply_keyboard,
+        )
+
+        markup = build_main_reply_keyboard(ReplyKeyboardState(repo_name="ductor", busy=True))
+
+        assert [button.text for button in markup.keyboard[0]] == [
+            "Control Panel",
+            "Active Runs",
+            "/stop",
+        ]
+        assert [button.text for button in markup.keyboard[1]] == ["Files", "Terminal", "Help"]
+        assert markup.keyboard[2][0].text == "/stop_all"
+
+    def test_detached_keyboard_is_minimal_and_stable(self) -> None:
+        from ductor_bot.messenger.telegram.sender import build_main_reply_keyboard
+
+        markup = build_main_reply_keyboard()
+
+        assert [button.text for button in markup.keyboard[0]] == [
+            "Control Panel",
+            "Active Runs",
+            "Files",
+        ]
+        assert [button.text for button in markup.keyboard[1]] == ["Terminal", "Help", "/stop_all"]
+
+    def test_resolves_only_static_mobile_keyboard_labels(self) -> None:
+        from ductor_bot.messenger.telegram.sender import resolve_main_reply_keyboard_command
+
+        assert resolve_main_reply_keyboard_command("Control Panel") == "/control"
+        assert resolve_main_reply_keyboard_command("Files") == "/files"
+        assert resolve_main_reply_keyboard_command("Terminal") == "/terminal"
+        assert resolve_main_reply_keyboard_command("terminal") is None
+        assert resolve_main_reply_keyboard_command("Choose Repo") is None
+        assert resolve_main_reply_keyboard_command("Repo: formazione") is None
+        assert resolve_main_reply_keyboard_command("Model: gpt-5.5") is None
+        assert resolve_main_reply_keyboard_command("Session") is None
+        assert resolve_main_reply_keyboard_command("Session Tools") is None
+        assert resolve_main_reply_keyboard_command("Stop All") is None
+        assert resolve_main_reply_keyboard_command("Attached: terminal:codex") is None
+        assert resolve_main_reply_keyboard_command("Attached: none") is None
+        assert resolve_main_reply_keyboard_command("Detached") is None
+        assert resolve_main_reply_keyboard_command("Detach") is None
+        assert resolve_main_reply_keyboard_command("Detach Session") is None
+
+    def test_resolves_inline_control_labels_without_matching_bare_lowercase_words(self) -> None:
+        from ductor_bot.messenger.telegram.sender import resolve_control_label_command
+
+        assert resolve_control_label_command("Choose Repo") == "/repo"
+        assert resolve_control_label_command("choose repo") == "/repo"
+        assert resolve_control_label_command("Repo") == "/repo"
+        assert resolve_control_label_command("Status") == "/status"
+        assert resolve_control_label_command("Session Tools") == "/session"
+        assert resolve_control_label_command("repo") is None
+        assert resolve_control_label_command("terminal") is None
+
+    def test_session_actions_are_not_rendered_in_persistent_keyboard(self) -> None:
+        from ductor_bot.messenger.telegram.sender import (
+            ReplyKeyboardSessionAction,
+            ReplyKeyboardState,
+            build_main_reply_keyboard,
+        )
+
+        markup = build_main_reply_keyboard(
+            ReplyKeyboardState(
+                repo_name="formazione",
+                session_actions=(
+                    ReplyKeyboardSessionAction("Action: Preview Convert 019dc100", "asc:previewwin:codex:full"),
+                    ReplyKeyboardSessionAction("Action: Preview Open 019dc103", "asc:previewwin:codex:history"),
+                ),
+            )
+        )
+
+        assert [button.text for button in markup.keyboard[0]] == [
+            "Control Panel",
+            "Active Runs",
+            "Files",
+        ]
+
+    async def test_contextual_keyboard_does_not_discover_session_actions(self) -> None:
+        from ductor_bot.messenger.telegram import sender
+        from ductor_bot.orchestrator.selectors.external_sessions import ExternalSessionSuggestion
+        from ductor_bot.session.key import SessionKey
+
+        orch = MagicMock()
+        session = MagicMock(
+            repo_name="formazione",
+            repo_path="C:/FORMAZIONE_APP",
+            model="gpt-5.5",
+            attached_label=None,
+        )
+        orch._sessions.get_active = AsyncMock(return_value=session)
+        orch.is_chat_busy.return_value = False
+        suggestions = [
+            ExternalSessionSuggestion(
+                provider="codex",
+                session_id="019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+                cwd="C:/FORMAZIONE_APP",
+                model="gpt-5.5",
+                pid=123,
+                remote=False,
+            ),
+            ExternalSessionSuggestion(
+                provider="codex",
+                session_id="019dc200-fabd-7cf1-bacb-d9ea2d18a944",
+                cwd="C:/FORMAZIONE_APP",
+                model="gpt-5.5",
+                pid=124,
+                remote=True,
+            ),
+            ExternalSessionSuggestion(
+                provider="codex",
+                session_id="019dc300-fabd-7cf1-bacb-d9ea2d18a945",
+                cwd="C:/FORMAZIONE_APP",
+                model="gpt-5.5",
+                source="history",
+            ),
+        ]
+
+        discover = AsyncMock(return_value=suggestions)
+        with (
+            patch.object(sender, "_discover_keyboard_sessions", new=discover),
+            patch.object(sender, "get_git_branch", new=AsyncMock(return_value="main")),
+        ):
+            markup = await sender.build_contextual_reply_keyboard(orch, SessionKey(chat_id=1))
+
+        discover.assert_not_awaited()
+        assert [button.text for button in markup.keyboard[0]] == [
+            "Control Panel",
+            "Active Runs",
+            "Files",
+        ]
+
+    async def test_contextual_keyboard_keeps_one_action_per_session_id(self) -> None:
+        from ductor_bot.messenger.telegram import sender
+        from ductor_bot.orchestrator.selectors.external_sessions import ExternalSessionSuggestion
+        from ductor_bot.session.key import SessionKey
+
+        orch = MagicMock()
+        session = MagicMock(
+            repo_name="formazione",
+            repo_path="C:/FORMAZIONE_APP",
+            model="gpt-5.5",
+            attached_label=None,
+        )
+        orch._sessions.get_active = AsyncMock(return_value=session)
+        orch.is_chat_busy.return_value = False
+        session_id = "019dc100-fabd-7cf1-bacb-d9ea2d18a943"
+        suggestions = [
+            ExternalSessionSuggestion(
+                provider="codex",
+                session_id=session_id,
+                cwd="C:/FORMAZIONE_APP",
+                model="gpt-5.5",
+                pid=48836,
+                remote=True,
+            ),
+            ExternalSessionSuggestion(
+                provider="codex",
+                session_id=session_id,
+                cwd="C:/FORMAZIONE_APP",
+                model="gpt-5.5",
+                pid=25636,
+                remote=False,
+            ),
+        ]
+
+        with (
+            patch.object(sender, "_discover_keyboard_sessions", new=AsyncMock(return_value=suggestions)),
+            patch.object(sender, "get_git_branch", new=AsyncMock(return_value="main")),
+        ):
+            markup = await sender.build_contextual_reply_keyboard(orch, SessionKey(chat_id=1))
+
+        assert [button.text for button in markup.keyboard[0]] == [
+            "Control Panel",
+            "Active Runs",
+            "Files",
+        ]
+
+    async def test_contextual_keyboard_uses_config_model_without_active_session(self) -> None:
+        from ductor_bot.messenger.telegram import sender
+        from ductor_bot.session.key import SessionKey
+
+        orch = MagicMock()
+        orch._config.model = "gpt-5.5"
+        orch._sessions.get_active = AsyncMock(return_value=None)
+        orch.is_chat_busy.return_value = False
+
+        with patch.object(sender, "_discover_keyboard_sessions", new=AsyncMock(return_value=[])):
+            markup = await sender.build_contextual_reply_keyboard(orch, SessionKey(chat_id=1))
+
+        assert [button.text for button in markup.keyboard[0]] == [
+            "Control Panel",
+            "Active Runs",
+            "Files",
+        ]
+
+    async def test_contextual_keyboard_ignores_stale_session_action_label(self) -> None:
+        from ductor_bot.messenger.telegram import sender
+        from ductor_bot.session.key import SessionKey
+
+        orch = MagicMock()
+        session = MagicMock(repo_path="C:/FORMAZIONE_APP")
+        orch._sessions.get_active = AsyncMock(return_value=session)
+        key = SessionKey(chat_id=1)
+        sender._replace_cached_session_actions(
+            key,
+            (
+                sender.ReplyKeyboardSessionAction(
+                    "Action: Preview Convert 019dc100",
+                    "asc:previewwin:codex:019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+                ),
+            ),
+        )
+        with patch.object(sender, "_discover_keyboard_sessions", new=AsyncMock(return_value=[])):
+            action = await sender.resolve_contextual_reply_keyboard_action(
+                orch,
+                key,
+                "Action: Preview Convert 019dc100",
+            )
+
+        assert action is None
+
+    async def test_contextual_keyboard_rejects_ambiguous_session_action(self) -> None:
+        from ductor_bot.messenger.telegram import sender
+        from ductor_bot.orchestrator.selectors.external_sessions import ExternalSessionSuggestion
+        from ductor_bot.session.key import SessionKey
+
+        orch = MagicMock()
+        session = MagicMock(repo_path="C:/FORMAZIONE_APP")
+        orch._sessions.get_active = AsyncMock(return_value=session)
+        suggestions = [
+            ExternalSessionSuggestion(
+                provider="codex",
+                session_id="019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+                cwd="C:/FORMAZIONE_APP",
+                model="gpt-5.5",
+                pid=123,
+                remote=False,
+            ),
+            ExternalSessionSuggestion(
+                provider="codex",
+                session_id="019dc100-bbbb-7cf1-bacb-d9ea2d18a944",
+                cwd="C:/FORMAZIONE_APP",
+                model="gpt-5.5",
+                pid=124,
+                remote=False,
+            ),
+        ]
+
+        with patch.object(sender, "_discover_keyboard_sessions", new=AsyncMock(return_value=suggestions)):
+            action = await sender.resolve_contextual_reply_keyboard_action(
+                orch,
+                SessionKey(chat_id=2),
+                "Action: Preview Convert 019dc100",
+            )
+
+        assert action is None
 
 
 class TestSendFile:

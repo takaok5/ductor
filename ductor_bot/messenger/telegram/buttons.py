@@ -21,6 +21,7 @@ _CODE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 
 _CALLBACK_DATA_MAX_BYTES = 64
+_ANSWER_PREFIX = "ans:"
 
 
 def _truncate_callback_data(text: str) -> str:
@@ -30,6 +31,24 @@ def _truncate_callback_data(text: str) -> str:
         return text
     truncated = encoded[:_CALLBACK_DATA_MAX_BYTES]
     return truncated.decode("utf-8", errors="ignore")
+
+
+def _answer_callback_data(label: str) -> str:
+    max_label_bytes = _CALLBACK_DATA_MAX_BYTES - len(_ANSWER_PREFIX.encode("utf-8"))
+    encoded = label.encode("utf-8")
+    if len(encoded) <= max_label_bytes:
+        return f"{_ANSWER_PREFIX}{label}"
+    return f"{_ANSWER_PREFIX}{encoded[:max_label_bytes].decode('utf-8', errors='ignore')}"
+
+
+def is_answer_callback(data: str) -> bool:
+    """Return True for assistant-generated answer buttons."""
+    return data.startswith(_ANSWER_PREFIX) and len(data) > len(_ANSWER_PREFIX)
+
+
+def parse_answer_callback(data: str) -> str | None:
+    """Decode an assistant-generated answer callback label."""
+    return data[len(_ANSWER_PREFIX) :] if is_answer_callback(data) else None
 
 
 def _mask_code(text: str) -> tuple[str, list[str]]:
@@ -87,7 +106,7 @@ def extract_buttons(text: str) -> tuple[str, InlineKeyboardMarkup | None]:
             btns.append(
                 InlineKeyboardButton(
                     text=label,
-                    callback_data=_truncate_callback_data(label),
+                    callback_data=_answer_callback_data(label),
                 ),
             )
         if btns:
@@ -119,8 +138,9 @@ def extract_buttons_for_session(
     for row in markup.inline_keyboard:
         for btn in row:
             if btn.callback_data:
+                label = parse_answer_callback(btn.callback_data) or btn.callback_data
                 btn.callback_data = _truncate_callback_data(
-                    f"ns:{session_name}:{btn.callback_data}"
+                    f"ns:{session_name}:{label}"
                 )
     return cleaned, markup
 

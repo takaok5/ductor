@@ -94,6 +94,11 @@ class SessionData:
     topic_name: str | None
     provider: str
     model: str
+    repo_name: str | None
+    repo_path: str | None
+    attached_label: str | None
+    attached_pid: int | None
+    attached_visible: bool
     created_at: str
     last_active: str
     provider_sessions: dict[str, ProviderSessionData] = field(default_factory=dict)
@@ -105,6 +110,11 @@ class SessionData:
         topic_name = _as_optional_str(raw.pop("topic_name", None))
         provider = _as_str(raw.pop("provider", "claude"), default="claude")
         model = _as_str(raw.pop("model", "opus"), default="opus")
+        repo_name = _as_optional_str(raw.pop("repo_name", None))
+        repo_path = _as_optional_str(raw.pop("repo_path", None))
+        attached_label = _as_optional_str(raw.pop("attached_label", None))
+        attached_pid = _as_optional_int(raw.pop("attached_pid", None))
+        attached_visible = bool(raw.pop("attached_visible", False))
         created_at = _as_str(raw.pop("created_at", ""), default="")
         last_active = _as_str(raw.pop("last_active", ""), default="")
         provider_sessions = _as_mapping(raw.pop("provider_sessions", None))
@@ -121,6 +131,11 @@ class SessionData:
         self.topic_name = topic_name
         self.provider = provider
         self.model = model
+        self.repo_name = repo_name
+        self.repo_path = repo_path
+        self.attached_label = attached_label
+        self.attached_pid = attached_pid
+        self.attached_visible = attached_visible
 
         now = datetime.now(UTC).isoformat()
         self.created_at = created_at or now
@@ -365,6 +380,7 @@ class SessionManager:
     ) -> SessionData:
         """Force-create a new session (empty ID, filled by CLI on first call)."""
         sessions = await self._load()
+        existing = sessions.get(key.storage_key)
         prov = provider or self._config.provider
         model_name = model or self._config.model
         new = SessionData(
@@ -373,6 +389,12 @@ class SessionManager:
             topic_id=key.topic_id,
             provider=prov,
             model=model_name,
+            topic_name=existing.topic_name if existing is not None else None,
+            repo_name=existing.repo_name if existing is not None else None,
+            repo_path=existing.repo_path if existing is not None else None,
+            attached_label=None,
+            attached_pid=None,
+            attached_visible=False,
             provider_sessions={},
         )
         sessions[key.storage_key] = new
@@ -395,14 +417,23 @@ class SessionManager:
                 chat_id=key.chat_id,
                 transport=key.transport,
                 topic_id=key.topic_id,
+                topic_name=self._topic_name_resolver(key.chat_id, key.topic_id)
+                if key.topic_id is not None and self._topic_name_resolver is not None
+                else None,
                 provider=provider,
                 model=model,
+                attached_label=None,
+                attached_pid=None,
+                attached_visible=False,
                 provider_sessions={},
             )
         else:
             current.clear_provider_session(provider)
             current.provider = provider
             current.model = model
+            current.attached_label = None
+            current.attached_pid = None
+            current.attached_visible = False
             current.last_active = datetime.now(UTC).isoformat()
         sessions[skey] = current
         await self._save(sessions)
@@ -432,6 +463,11 @@ class SessionManager:
                 self._merge_provider_sessions(current, session)
                 current.provider = session.provider
                 current.model = session.model
+                current.repo_name = session.repo_name
+                current.repo_path = session.repo_path
+                current.attached_label = session.attached_label
+                current.attached_pid = session.attached_pid
+                current.attached_visible = session.attached_visible
                 if session.topic_name and not current.topic_name:
                     current.topic_name = session.topic_name
 
@@ -445,6 +481,11 @@ class SessionManager:
             # Keep caller reference in sync with persisted aggregate values.
             session.provider = current.provider
             session.model = current.model
+            session.repo_name = current.repo_name
+            session.repo_path = current.repo_path
+            session.attached_label = current.attached_label
+            session.attached_pid = current.attached_pid
+            session.attached_visible = current.attached_visible
             session.last_active = current.last_active
             session.provider_sessions = self._clone_provider_sessions(current.provider_sessions)
             session.message_count = current.message_count
@@ -523,6 +564,100 @@ class SessionManager:
             # Keep caller reference aligned with persisted target.
             session.provider = current.provider
             session.model = current.model
+            session.repo_name = current.repo_name
+            session.repo_path = current.repo_path
+
+    async def attach_session(  # noqa: PLR0913
+        self,
+        key: SessionKey,
+        *,
+        provider: str,
+        model: str,
+        session_id: str,
+        repo_name: str | None,
+        repo_path: str | None,
+        label: str,
+        pid: int | None,
+        visible: bool,
+    ) -> SessionData:
+        """Bind the current chat/topic to an existing resumable provider session."""
+        sessions = await self._load()
+        skey = key.storage_key
+        current = sessions.get(skey)
+        if current is None:
+            current = SessionData(
+                chat_id=key.chat_id,
+                transport=key.transport,
+                topic_id=key.topic_id,
+                topic_name=self._topic_name_resolver(key.chat_id, key.topic_id)
+                if key.topic_id is not None and self._topic_name_resolver is not None
+                else None,
+                provider=provider,
+                model=model,
+                repo_name=repo_name,
+                repo_path=repo_path,
+                attached_label=label,
+                attached_pid=pid,
+                attached_visible=visible,
+                provider_sessions={},
+            )
+        else:
+            current.provider = provider
+            current.model = model
+            current.repo_name = repo_name
+            current.repo_path = repo_path
+            current.attached_label = label
+            current.attached_pid = pid
+            current.attached_visible = visible
+            self._apply_topic_name(current)
+
+        current.session_id = session_id
+        sessions[skey] = current
+        await self._save(sessions)
+        logger.info("Session attached label=%s session=%s", label, session_id[:8])
+        return current
+
+    async def clear_attachment(self, key: SessionKey) -> SessionData | None:
+        """Clear attachment metadata for a chat/topic without resetting the session."""
+        sessions = await self._load()
+        current = sessions.get(key.storage_key)
+        if current is None:
+            return None
+        current.attached_label = None
+        current.attached_pid = None
+        current.attached_visible = False
+        sessions[key.storage_key] = current
+        await self._save(sessions)
+        logger.info("Session attachment cleared")
+        return current
+
+    async def set_repo(self, key: SessionKey, repo_name: str, repo_path: str) -> SessionData:
+        """Persist selected repository for a chat/topic."""
+        sessions = await self._load()
+        skey = key.storage_key
+        current = sessions.get(skey)
+        if current is None:
+            current = SessionData(
+                chat_id=key.chat_id,
+                transport=key.transport,
+                topic_id=key.topic_id,
+                topic_name=self._topic_name_resolver(key.chat_id, key.topic_id)
+                if key.topic_id is not None and self._topic_name_resolver is not None
+                else None,
+                provider=self._config.provider,
+                model=self._config.model,
+                repo_name=repo_name,
+                repo_path=repo_path,
+                provider_sessions={},
+            )
+        else:
+            current.repo_name = repo_name
+            current.repo_path = repo_path
+            self._apply_topic_name(current)
+        sessions[skey] = current
+        await self._save(sessions)
+        logger.info("Session repo selected repo=%s path=%s", repo_name, repo_path)
+        return current
 
     def _raw_entry_missing_model(self, storage_key: str) -> bool:
         """Return True when raw session JSON exists but has no ``model`` key.
@@ -597,26 +732,27 @@ class SessionManager:
         ``"12345:99"``) to transport-prefixed keys (``"tg:12345"``,
         ``"tg:12345:99"``).
         """
+        return await asyncio.to_thread(self._load_sync)
 
-        def _read() -> dict[str, SessionData]:
-            data = load_json(self._path)
-            if data is None:
-                return {}
-            result: dict[str, SessionData] = {}
-            for k, v in data.items():
-                parsed = SessionKey.parse(k)
-                if "topic_id" not in v and parsed.topic_id is not None:
-                    v["topic_id"] = parsed.topic_id
-                # Propagate transport from the parsed key into the dict
-                # so SessionData picks it up (legacy entries lack it).
-                if "transport" not in v:
-                    v["transport"] = parsed.transport
-                sd = SessionData(**v)
-                # Re-key under the canonical prefixed storage key
-                result[parsed.storage_key] = sd
-            return result
+    def peek_active(self, key: SessionKey) -> SessionData | None:
+        """Return the current session for *key* synchronously without creating one."""
+        return self._load_sync().get(key.storage_key)
 
-        return await asyncio.to_thread(_read)
+    def _load_sync(self) -> dict[str, SessionData]:
+        """Load sessions from disk synchronously for non-async call sites."""
+        data = load_json(self._path)
+        if data is None:
+            return {}
+        result: dict[str, SessionData] = {}
+        for k, v in data.items():
+            parsed = SessionKey.parse(k)
+            if "topic_id" not in v and parsed.topic_id is not None:
+                v["topic_id"] = parsed.topic_id
+            if "transport" not in v:
+                v["transport"] = parsed.transport
+            sd = SessionData(**v)
+            result[parsed.storage_key] = sd
+        return result
 
     async def _save(self, sessions: dict[str, SessionData]) -> None:
         """Atomically write sessions to JSON file."""

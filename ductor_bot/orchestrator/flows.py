@@ -8,6 +8,7 @@ import signal
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ductor_bot.cli.timeout_controller import TimeoutConfig as TCConfig
@@ -19,6 +20,10 @@ from ductor_bot.infra.inflight import InflightTurn
 from ductor_bot.log_context import set_log_context
 from ductor_bot.orchestrator.hooks import HookContext
 from ductor_bot.orchestrator.registry import OrchestratorResult
+from ductor_bot.orchestrator.selectors.external_sessions import (
+    adopt_codex_remote_backend,
+    find_external_session,
+)
 from ductor_bot.session import SessionData, SessionKey
 from ductor_bot.text.response_format import session_error_text, timeout_error_text
 from ductor_bot.workspace.loader import read_mainmemory
@@ -27,6 +32,30 @@ if TYPE_CHECKING:
     from ductor_bot.orchestrator.core import Orchestrator
 
 logger = logging.getLogger(__name__)
+
+
+def _repo_from_path(orch: Orchestrator, repo_path: str | None) -> tuple[str | None, str | None]:
+    if not repo_path:
+        return None, None
+    repo_key = _path_key(repo_path)
+    for repo in orch.config.repos:
+        if repo.path == repo_path or _path_key(repo.path) == repo_key:
+            return repo.name, repo.path
+    return Path(repo_path).name or repo_path, repo_path
+
+
+def _path_key(value: str) -> str:
+    try:
+        return str(Path(value).expanduser().resolve()).casefold()
+    except OSError:
+        return str(Path(value).expanduser()).casefold()
+
+
+async def _kill_key_processes(orch: Orchestrator, key: SessionKey) -> None:
+    if key.topic_id is None:
+        await orch._process_registry.kill_all(key.chat_id)
+    else:
+        await orch._process_registry.kill_all(key.chat_id, topic_id=key.topic_id)
 
 
 @dataclass(slots=True)
@@ -116,6 +145,7 @@ async def _prepare_normal(
         append_system_prompt=append_prompt,
         model_override=req_model,
         provider_override=req_provider,
+        working_dir_override=session.repo_path,
         chat_id=key.chat_id,
         topic_id=key.topic_id,
         resume_session=None if is_new else session.session_id,
@@ -141,6 +171,60 @@ async def _update_session(
     )
 
 
+async def _maybe_open_session_terminal(
+    orch: Orchestrator,
+    key: SessionKey,
+    session: SessionData,
+) -> None:
+    """Open or reuse a real interactive terminal for the session when enabled."""
+    if not orch.config.execution.visible_terminal:
+        return
+    if not session.session_id:
+        return
+    external = await find_external_session(
+        provider=session.provider,
+        session_id=session.session_id,
+        current_repo_path=session.repo_path,
+        require_remote=orch.config.execution.codex_backend == "app-server",
+    )
+    if external is not None:
+        if orch.config.execution.codex_backend == "app-server":
+            await adopt_codex_remote_backend(external)
+        repo_name, repo_path = _repo_from_path(orch, external.cwd)
+        await orch._sessions.attach_session(
+            key,
+            provider=session.provider,
+            model=external.model or session.model,
+            session_id=session.session_id,
+            repo_name=repo_name if repo_path is not None else session.repo_name,
+            repo_path=repo_path if repo_path is not None else session.repo_path,
+            label=f"external:{session.provider}",
+            pid=external.pid,
+            visible=True,
+        )
+        return
+    terminal = await orch.ensure_session_terminal(
+        key,
+        provider=session.provider,
+        model=session.model,
+        session_id=session.session_id,
+        cwd=session.repo_path,
+    )
+    if terminal is None:
+        return
+    await orch._sessions.attach_session(
+        key,
+        provider=session.provider,
+        model=session.model,
+        session_id=session.session_id,
+        repo_name=session.repo_name,
+        repo_path=session.repo_path,
+        label=f"terminal:{session.provider}",
+        pid=terminal.process.pid,
+        visible=True,
+    )
+
+
 async def _reset_on_error(
     orch: Orchestrator,
     key: SessionKey,
@@ -150,7 +234,7 @@ async def _reset_on_error(
     cli_detail: str = "",
 ) -> OrchestratorResult:
     """Kill processes, preserve session, return user-facing error."""
-    await orch._process_registry.kill_all(key.chat_id)
+    await _kill_key_processes(orch, key)
     logger.warning("Session error preserved model=%s provider=%s", model_name, provider_name)
     return OrchestratorResult(
         text=session_error_text(model_name, cli_detail),
@@ -170,7 +254,7 @@ async def _handle_timeout(
     so that the next user message can ``--resume`` the timed-out session.
     """
     model_name, _provider_name = _request_target(orch, request)
-    await orch._process_registry.kill_all(key.chat_id)
+    await _kill_key_processes(orch, key)
 
     # Persist the session_id captured from SystemInitEvent so resume works.
     if response.session_id and response.session_id != session.session_id:
@@ -331,7 +415,7 @@ async def _recover_session(
     logger.warning("recovery.%s chat=%s action=retry", ctx.reason, key.chat_id)
     model_name = ctx.model_override or orch._config.model
     provider_name = orch.models.provider_for(model_name)
-    await orch._process_registry.kill_all(key.chat_id)
+    await _kill_key_processes(orch, key)
     orch._process_registry.clear_abort(key.chat_id)
     await orch._sessions.reset_provider_session(key, provider=provider_name, model=model_name)
 
@@ -456,6 +540,7 @@ async def normal(  # noqa: PLR0911
                 cli_detail=response.result,
             )
         await _update_session(orch, session, response)
+        await _maybe_open_session_terminal(orch, key, session)
         logger.info("Normal flow completed")
         req_model, _prov = _request_target(orch, request)
         result = _finish_normal(
@@ -534,6 +619,7 @@ async def normal_streaming(  # noqa: PLR0911
                 cli_detail=response.result,
             )
         await _update_session(orch, session, response)
+        await _maybe_open_session_terminal(orch, key, session)
         if orch._memory_flusher is not None:
             await orch._memory_flusher.maybe_flush(key, session)
         logger.info("Streaming flow completed")
@@ -674,6 +760,7 @@ async def named_session_flow(
         chat_id=key.chat_id,
         topic_id=key.topic_id,
         process_label=f"ns:{session_name}",
+        working_dir_override=ns.repo_path or None,
         resume_session=ns.session_id or None,
         timeout_seconds=resolve_timeout(orch._config, "normal"),
         timeout_controller=_make_timeout_controller(orch, "normal"),
@@ -720,6 +807,7 @@ async def named_session_streaming(
         chat_id=key.chat_id,
         topic_id=key.topic_id,
         process_label=f"ns:{session_name}",
+        working_dir_override=ns.repo_path or None,
         resume_session=ns.session_id or None,
         timeout_seconds=resolve_timeout(orch._config, "normal"),
         timeout_controller=_make_timeout_controller(orch, "normal"),

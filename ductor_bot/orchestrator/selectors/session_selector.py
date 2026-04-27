@@ -77,6 +77,28 @@ def _format_topic_block(topic_sessions: list[SessionData]) -> str:
     return "\n".join(lines)
 
 
+def _format_active_process_block(orch: Orchestrator, chat_id: int) -> str:
+    """Build the active process section for the selector."""
+    active = orch.list_active_processes(chat_id)
+    if not active:
+        return ""
+
+    lines = ["Active processes"]
+    for idx, proc in enumerate(active, 1):
+        age = format_age(time.time() - proc.registered_at)
+        runtime = f"{proc.provider}/{proc.model}" if proc.provider and proc.model else proc.label
+        suffix = " visible" if proc.visible else " headless"
+        if proc.persistent:
+            suffix += "/persistent"
+        suffix += "/busy" if proc.busy else "/idle"
+        resume = f" · sid={proc.resume_session[:8]}..." if proc.resume_session else ""
+        cwd = f"\n     cwd: `{proc.cwd}`" if proc.cwd else ""
+        lines.append(
+            f"  {idx}. {runtime} · pid={proc.process.pid} · {proc.label} · {age}{suffix}{resume}{cwd}"
+        )
+    return "\n".join(lines)
+
+
 async def _build_page(
     orch: Orchestrator,
     chat_id: int,
@@ -86,8 +108,9 @@ async def _build_page(
     sessions = orch.list_named_sessions(chat_id)
     topic_sessions = await orch.list_topic_sessions(chat_id)
     topic_block = _format_topic_block(topic_sessions)
+    active_block = _format_active_process_block(orch, chat_id)
 
-    if not sessions and not topic_sessions:
+    if not sessions and not topic_sessions and not active_block:
         body = t("sessions.empty")
         if note:
             body = f"{note}\n\n{body}"
@@ -98,12 +121,16 @@ async def _build_page(
                 body,
                 SEP,
                 t("sessions.start_hint"),
+                "Attach an existing one with `/attach` or `/attach codex <session_id>`.",
             ),
         )
 
     lines: list[str] = []
     rows: list[list[Button]] = []
     now = time.time()
+
+    if active_block:
+        lines.append(active_block)
 
     if topic_block:
         lines.append(topic_block)
@@ -141,7 +168,7 @@ async def _build_page(
     if len(sessions) > 1:
         rows.append([Button(text=t("sessions.btn_end_all"), callback_data="nsc:endall")])
 
-    total = len(sessions) + len(topic_sessions)
+    total = len(sessions) + len(topic_sessions) + len(orch.list_active_processes(chat_id))
     info_lines: list[str] = [t("sessions.active_count", count=total)]
     if note:
         info_lines.append(note)

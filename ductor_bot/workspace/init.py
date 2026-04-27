@@ -306,6 +306,7 @@ _REQUIRED_DIRS = (
     "workspace/tasks",
     "workspace/skills",
     "config",
+    "terminals",
 )
 
 

@@ -13,7 +13,9 @@ from ductor_bot.infra.updater import UpdateObserver, consume_upgrade_sentinel
 from ductor_bot.infra.version import get_current_version
 
 if TYPE_CHECKING:
+    from ductor_bot.config import AgentConfig
     from ductor_bot.messenger.telegram.app import TelegramBot
+    from ductor_bot.session import SessionData
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +77,42 @@ async def _handle_recovery(bot: TelegramBot, sentinel: dict[str, object] | None)
     bot._orch.inflight_tracker.clear()
 
 
+async def _adopt_startup_codex_remote_backend(
+    config: AgentConfig,
+    sessions: list[SessionData],
+) -> bool:
+    """Reconnect the bot to the latest visible Codex remote terminal on restart."""
+    if config.execution.codex_backend != "app-server":
+        return False
+
+    from ductor_bot.orchestrator.selectors.external_sessions import (
+        adopt_codex_remote_backend,
+        find_external_session,
+    )
+
+    latest_first = sorted(sessions, key=lambda session: session.last_active or "", reverse=True)
+    for session in latest_first:
+        if session.provider != "codex" or not session.session_id:
+            continue
+        suggestion = await find_external_session(
+            provider="codex",
+            session_id=session.session_id,
+            current_repo_path=session.repo_path,
+            require_remote=True,
+        )
+        if suggestion is None or not suggestion.remote_url:
+            continue
+        await adopt_codex_remote_backend(suggestion)
+        logger.info(
+            "Startup adopted Codex remote backend session=%s ws_url=%s pid=%s",
+            session.session_id[:8],
+            suggestion.remote_url,
+            suggestion.pid,
+        )
+        return True
+    return False
+
+
 async def _run_primary_startup(bot: TelegramBot) -> None:
     """Create orchestrator, handle sentinels, recovery, and update observer.
 
@@ -96,6 +134,7 @@ async def _run_primary_startup(bot: TelegramBot) -> None:
     seeded = bot._topic_names.seed_from_sessions(all_sessions)
     if seeded:
         logger.info("Topic name cache seeded with %d name(s)", seeded)
+    await _adopt_startup_codex_remote_backend(bot.config, all_sessions)
     bot._orch._sessions.set_topic_name_resolver(bot._topic_names.resolve)
 
     sentinel = await _handle_restart_sentinel(bot)

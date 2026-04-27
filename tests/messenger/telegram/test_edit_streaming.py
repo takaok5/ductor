@@ -19,6 +19,7 @@ def _make_editor(
     edit_interval: float = 0.0,
     max_failures: int = 3,
     thread_id: int | None = None,
+    reply_keyboard: object | None = None,
 ) -> tuple[MagicMock, EditStreamEditor]:
     """Create a bot mock and an EditStreamEditor with zero throttle by default."""
     from ductor_bot.config import StreamingConfig
@@ -38,6 +39,7 @@ def _make_editor(
         chat_id=1,
         reply_to=reply_to,
         cfg=cfg,
+        reply_keyboard=reply_keyboard,
         thread_id=thread_id,
     )
     return bot, editor
@@ -58,12 +60,35 @@ class TestEditStreamEditor:
         bot.send_message.assert_called_once()
         assert bot.send_message.call_args.kwargs["parse_mode"] == ParseMode.HTML
 
+    async def test_editable_message_does_not_attach_reply_keyboard(self) -> None:
+        from ductor_bot.messenger.telegram.sender import build_main_reply_keyboard
+
+        reply_keyboard = build_main_reply_keyboard()
+        bot, editor = _make_editor(reply_keyboard=reply_keyboard)
+
+        await editor.append_text("Hello world")
+        await editor.finalize("")
+
+        assert "reply_markup" not in bot.send_message.call_args.kwargs
+
     async def test_first_text_replies_when_reply_to_set(self) -> None:
         reply_msg = MagicMock(spec=Message)
         _, editor = _make_editor(reply_to=reply_msg)
         await editor.append_text("First")
         await editor.finalize("")
         reply_msg.answer.assert_called_once()
+
+    async def test_reply_answer_does_not_attach_reply_keyboard(self) -> None:
+        from ductor_bot.messenger.telegram.sender import build_main_reply_keyboard
+
+        reply_msg = MagicMock(spec=Message)
+        reply_keyboard = build_main_reply_keyboard()
+        _, editor = _make_editor(reply_to=reply_msg, reply_keyboard=reply_keyboard)
+
+        await editor.append_text("First")
+        await editor.finalize("")
+
+        assert "reply_markup" not in reply_msg.answer.call_args.kwargs
 
     async def test_second_text_edits_same_message(self) -> None:
         bot, editor = _make_editor()

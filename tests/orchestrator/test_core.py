@@ -9,7 +9,7 @@ import pytest
 
 from ductor_bot.cli.auth import AuthResult, AuthStatus
 from ductor_bot.cli.types import AgentResponse
-from ductor_bot.config import AgentConfig
+from ductor_bot.config import AgentConfig, RepoConfig
 from ductor_bot.errors import CLIError, CronError, SessionError, StreamError, WorkspaceError
 from ductor_bot.orchestrator.core import Orchestrator
 from ductor_bot.session.key import SessionKey
@@ -72,6 +72,68 @@ async def test_new_command_resets_only_active_provider_bucket(orch: Orchestrator
     assert active.provider_sessions["codex"].session_id == "codex-sid"
 
 
+async def test_new_command_preserves_selected_repository(orch: Orchestrator) -> None:
+    repo_dir = orch.paths.ductor_home / "workspace" / "formazione"
+    repo_dir.mkdir(parents=True)
+    orch._config.repos = [RepoConfig(name="formazione", path=str(repo_dir))]
+    await orch._sessions.set_repo(SessionKey(chat_id=1), "formazione", str(repo_dir))
+
+    await orch.handle_message(SessionKey(chat_id=1), "/new")
+
+    active = await orch._sessions.get_active(SessionKey(chat_id=1))
+    assert active is not None
+    assert active.repo_name == "formazione"
+    assert active.repo_path == str(repo_dir)
+
+
+async def test_ensure_session_terminal_passes_codex_backend(orch: Orchestrator) -> None:
+    orch._config.execution.visible_terminal = True
+    orch._config.execution.codex_backend = "app-server"
+    ensure_terminal = AsyncMock(return_value=None)
+
+    with patch("ductor_bot.orchestrator.core.ensure_interactive_terminal", ensure_terminal):
+        await orch.ensure_session_terminal(
+            SessionKey(chat_id=1),
+            provider="codex",
+            model="gpt-5.4",
+            session_id="sess-123",
+            cwd="C:/repo",
+        )
+
+    cfg = ensure_terminal.await_args.args[0]
+    assert cfg.codex_backend == "app-server"
+
+
+async def test_submit_named_session_inherits_selected_repository(orch: Orchestrator) -> None:
+    from ductor_bot.background.models import BackgroundSubmit
+    from ductor_bot.orchestrator.core import NamedSessionRequest
+
+    repo_dir = orch.paths.ductor_home / "workspace" / "formazione"
+    repo_dir.mkdir(parents=True)
+    await orch._sessions.set_repo(SessionKey(chat_id=1), "formazione", str(repo_dir))
+
+    background = MagicMock()
+    background.submit = MagicMock(return_value="task-123")
+    orch._observers.background = background
+
+    task_id, session_name = orch.submit_named_session(
+        1,
+        "Do something",
+        NamedSessionRequest(message_id=10, thread_id=None),
+    )
+
+    assert task_id == "task-123"
+    assert session_name
+    submit = background.submit.call_args.args[0]
+    assert isinstance(submit, BackgroundSubmit)
+    assert submit.working_dir_override == str(repo_dir)
+
+    ns = orch._named_sessions.get(1, session_name)
+    assert ns is not None
+    assert ns.repo_name == "formazione"
+    assert ns.repo_path == str(repo_dir)
+
+
 async def test_stop_aborts_nothing_running(orch: Orchestrator) -> None:
     # /stop is handled by the middleware abort path before reaching the orchestrator.
     # Direct abort() returns 0 when no process is active.
@@ -82,6 +144,11 @@ async def test_stop_aborts_nothing_running(orch: Orchestrator) -> None:
 async def test_status_command(orch: Orchestrator) -> None:
     result = await orch.handle_message(SessionKey(chat_id=1), "/status")
     assert "Model:" in result.text
+
+
+async def test_projects_alias_routes_to_repo_selector(orch: Orchestrator) -> None:
+    result = await orch.handle_message(SessionKey(chat_id=1), "/projects")
+    assert "Repository Selector" in result.text
 
 
 # -- normal flow routing --

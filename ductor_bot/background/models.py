@@ -18,6 +18,7 @@ class BackgroundSubmit:
     resume_session_id: str = ""
     provider_override: str = ""
     model_override: str = ""
+    working_dir_override: str = ""
 
 
 @dataclass(slots=True)
@@ -35,6 +36,7 @@ class BackgroundTask:
     asyncio_task: asyncio.Task[None] | None = field(default=None, repr=False)
     session_name: str = ""
     resume_session_id: str = ""
+    working_dir_override: str = ""
 
 
 @dataclass(slots=True)

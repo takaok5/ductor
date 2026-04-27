@@ -136,6 +136,8 @@ class NamedSession:
     chat_id: int
     provider: str
     model: str
+    repo_name: str
+    repo_path: str
     session_id: str
     prompt_preview: str
     status: str  # "running" | "idle" | "ended"
@@ -152,6 +154,8 @@ def _session_from_dict(data: dict[str, Any]) -> NamedSession:
         chat_id=int(data.get("chat_id", 0)),
         provider=str(data.get("provider", "")),
         model=str(data.get("model", "")),
+        repo_name=str(data.get("repo_name", "")),
+        repo_path=str(data.get("repo_path", "")),
         session_id=str(data.get("session_id", "")),
         prompt_preview=str(data.get("prompt_preview", "")),
         status=str(data.get("status", "ended")),
@@ -194,6 +198,8 @@ class NamedSessionRegistry:
                     chat_id=ns.chat_id,
                     provider=ns.provider,
                     model=ns.model,
+                    repo_name=ns.repo_name,
+                    repo_path=ns.repo_path,
                     session_id=ns.session_id,
                     prompt_preview=ns.prompt_preview,
                     status="idle",
@@ -210,12 +216,15 @@ class NamedSessionRegistry:
         entries = [asdict(ns) for ns in self._sessions.values() if ns.status != "ended"]
         atomic_json_save(self._path, {"sessions": entries})
 
-    def create(
+    def create(  # noqa: PLR0913
         self,
         chat_id: int,
         provider: str,
         model: str,
         prompt_preview: str,
+        *,
+        repo_name: str = "",
+        repo_path: str = "",
     ) -> NamedSession:
         """Create a new named session. Raises ValueError if limit exceeded."""
         active = self.active_names(chat_id)
@@ -229,6 +238,8 @@ class NamedSessionRegistry:
             chat_id=chat_id,
             provider=provider,
             model=model,
+            repo_name=repo_name,
+            repo_path=repo_path,
             session_id="",
             prompt_preview=prompt_preview[:60],
             status="running",

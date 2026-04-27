@@ -16,7 +16,7 @@ class TestExtractButtons:
         assert len(markup.inline_keyboard) == 1
         assert len(markup.inline_keyboard[0]) == 1
         assert markup.inline_keyboard[0][0].text == "Yes"
-        assert markup.inline_keyboard[0][0].callback_data == "Yes"
+        assert markup.inline_keyboard[0][0].callback_data == "ans:Yes"
 
     def test_two_buttons_same_line_one_row(self) -> None:
         from ductor_bot.messenger.telegram.buttons import extract_buttons
@@ -126,7 +126,17 @@ class TestExtractButtons:
 
         _, markup = extract_buttons("[button:Short]")
         assert markup is not None
-        assert markup.inline_keyboard[0][0].callback_data == "Short"
+        assert markup.inline_keyboard[0][0].callback_data == "ans:Short"
+
+    def test_answer_callback_helpers_decode_answer_buttons(self) -> None:
+        from ductor_bot.messenger.telegram.buttons import (
+            is_answer_callback,
+            parse_answer_callback,
+        )
+
+        assert is_answer_callback("ans:Approve") is True
+        assert parse_answer_callback("ans:Approve") == "Approve"
+        assert parse_answer_callback("qk:cmd:status") is None
 
     def test_special_characters_in_button_text(self) -> None:
         from ductor_bot.messenger.telegram.buttons import extract_buttons

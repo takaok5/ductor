@@ -8,7 +8,11 @@ from typing import TYPE_CHECKING
 
 from ductor_bot.i18n import t
 from ductor_bot.messenger.telegram.callbacks import button_grid_to_markup
-from ductor_bot.messenger.telegram.sender import SendRichOpts, send_rich
+from ductor_bot.messenger.telegram.sender import (
+    SendRichOpts,
+    build_contextual_reply_keyboard,
+    send_rich,
+)
 from ductor_bot.messenger.telegram.topic import (
     TopicNameCache,
     get_session_key,
@@ -44,11 +48,16 @@ async def handle_interrupt(
     interrupted = orchestrator.interrupt(chat_id)
     logger.info("Interrupt requested interrupted=%d", interrupted)
     msg = t("interrupt.done", count=interrupted) if interrupted else t("interrupt.nothing")
+    key = get_session_key(message)
     await send_rich(
         bot,
         chat_id,
         msg,
-        SendRichOpts(reply_to_message_id=message.message_id, thread_id=get_thread_id(message)),
+        SendRichOpts(
+            reply_to_message_id=message.message_id,
+            reply_keyboard=await build_contextual_reply_keyboard(orchestrator, key),
+            thread_id=get_thread_id(message),
+        ),
     )
     return True
 
@@ -70,11 +79,16 @@ async def handle_abort(
     killed = await orchestrator.abort(chat_id)
     logger.info("Abort requested killed=%d", killed)
     text = stop_text(bool(killed), orchestrator.active_provider_name)
+    key = get_session_key(message)
     await send_rich(
         bot,
         chat_id,
         text,
-        SendRichOpts(reply_to_message_id=message.message_id, thread_id=get_thread_id(message)),
+        SendRichOpts(
+            reply_to_message_id=message.message_id,
+            reply_keyboard=await build_contextual_reply_keyboard(orchestrator, key),
+            thread_id=get_thread_id(message),
+        ),
     )
     return True
 
@@ -103,11 +117,16 @@ async def handle_abort_all(
 
     logger.info("Abort ALL requested killed=%d", killed)
     text = t("abort_all.done", count=killed) if killed else t("abort_all.nothing")
+    key = get_session_key(message)
     await send_rich(
         bot,
         chat_id,
         text,
-        SendRichOpts(reply_to_message_id=message.message_id, thread_id=get_thread_id(message)),
+        SendRichOpts(
+            reply_to_message_id=message.message_id,
+            reply_keyboard=await build_contextual_reply_keyboard(orchestrator, key),
+            thread_id=get_thread_id(message),
+        ),
     )
     return True
 
@@ -117,19 +136,32 @@ async def handle_command(orchestrator: Orchestrator, bot: Bot, message: Message)
     if not message.text:
         return
     key = get_session_key(message)
+    await handle_command_text(orchestrator, bot, key, message.text.strip(), message)
+
+
+async def handle_command_text(
+    orchestrator: Orchestrator,
+    bot: Bot,
+    key: SessionKey,
+    text: str,
+    reply_to: Message,
+) -> None:
+    """Route explicit command text and reply with contextual keyboards."""
     chat_id = key.chat_id
-    thread_id = get_thread_id(message)
-    logger.info("Command dispatched cmd=%s", message.text.strip()[:40])
+    thread_id = get_thread_id(reply_to)
+    logger.info("Command dispatched cmd=%s", text[:40])
     async with TypingContext(bot, chat_id, thread_id=thread_id):
-        result = await orchestrator.handle_message(key, message.text.strip())
+        result = await orchestrator.handle_message(key, text)
     markup = button_grid_to_markup(result.buttons) if result.buttons else None
+    reply_keyboard = await build_contextual_reply_keyboard(orchestrator, key)
     await send_rich(
         bot,
         chat_id,
         result.text,
         SendRichOpts(
-            reply_to_message_id=message.message_id,
+            reply_to_message_id=reply_to.message_id,
             reply_markup=markup,
+            reply_keyboard=reply_keyboard,
             thread_id=thread_id,
         ),
     )
@@ -166,7 +198,14 @@ async def handle_new_session(
                 bot,
                 chat_id,
                 t("new.topic_not_found", name=topic_name),
-                SendRichOpts(reply_to_message_id=message.message_id, thread_id=thread_id),
+                SendRichOpts(
+                    reply_to_message_id=message.message_id,
+                    reply_keyboard=await build_contextual_reply_keyboard(
+                        orchestrator,
+                        get_session_key(message),
+                    ),
+                    thread_id=thread_id,
+                ),
             )
             return
         key = SessionKey(chat_id=chat_id, topic_id=topic_id)
@@ -177,7 +216,11 @@ async def handle_new_session(
             bot,
             chat_id,
             t("new.topic_reset", name=resolved_name, provider=provider),
-            SendRichOpts(reply_to_message_id=message.message_id, thread_id=thread_id),
+            SendRichOpts(
+                reply_to_message_id=message.message_id,
+                reply_keyboard=await build_contextual_reply_keyboard(orchestrator, key),
+                thread_id=thread_id,
+            ),
         )
         return
 
@@ -188,7 +231,11 @@ async def handle_new_session(
         bot,
         chat_id,
         new_session_text(provider),
-        SendRichOpts(reply_to_message_id=message.message_id, thread_id=thread_id),
+        SendRichOpts(
+            reply_to_message_id=message.message_id,
+            reply_keyboard=await build_contextual_reply_keyboard(orchestrator, key),
+            thread_id=thread_id,
+        ),
     )
 
 

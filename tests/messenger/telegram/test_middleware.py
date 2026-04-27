@@ -287,12 +287,32 @@ class TestSequentialMiddleware:
         mw.set_abort_handler(abort_handler)
 
         handler = AsyncMock()
-        msg = _make_message(chat_id=1, text="stop")
+        msg = _make_message(chat_id=1, text="/stop")
 
         result = await mw(handler, msg, {})
         abort_handler.assert_called_once()
         handler.assert_not_called()
         assert result is None
+
+    async def test_natural_abort_words_reach_handler(self) -> None:
+        from ductor_bot.messenger.telegram.middleware import SequentialMiddleware
+
+        mw = SequentialMiddleware()
+        abort_handler = AsyncMock(return_value=True)
+        mw.set_abort_handler(abort_handler)
+
+        for index, word in enumerate(
+            ("stop", "abort", "halt", "wait", "hold", "exit", "quit", "cancel", "stopp", "warte"),
+            start=1,
+        ):
+            handler = AsyncMock(return_value="handled")
+            msg = _make_message(chat_id=1, text=word)
+            msg.message_id = index
+            result = await mw(handler, msg, {})
+            assert result == "handled"
+            handler.assert_called_once()
+
+        abort_handler.assert_not_called()
 
     async def test_non_abort_reaches_handler(self) -> None:
         from ductor_bot.messenger.telegram.middleware import SequentialMiddleware
@@ -307,23 +327,25 @@ class TestSequentialMiddleware:
         await mw(handler, msg, {})
         handler.assert_called_once()
 
-    async def test_abort_all_trigger_bypasses_lock(self) -> None:
+    async def test_stop_all_command_uses_quick_handler_for_confirmation(self) -> None:
         from ductor_bot.messenger.telegram.middleware import SequentialMiddleware
 
         mw = SequentialMiddleware()
+        quick_handler = AsyncMock(return_value=True)
         abort_all_handler = AsyncMock(return_value=True)
+        mw.set_quick_command_handler(quick_handler)
         mw.set_abort_all_handler(abort_all_handler)
 
         handler = AsyncMock()
-        msg = _make_message(chat_id=1, text="stop all")
+        msg = _make_message(chat_id=1, text="/stop_all")
 
         result = await mw(handler, msg, {})
-        abort_all_handler.assert_called_once()
+        quick_handler.assert_awaited_once()
+        abort_all_handler.assert_not_called()
         handler.assert_not_called()
         assert result is None
 
-    async def test_abort_all_checked_before_abort(self) -> None:
-        """'stop all' should trigger abort_all, NOT single abort."""
+    async def test_stop_all_command_does_not_trigger_abort_handlers(self) -> None:
         from ductor_bot.messenger.telegram.middleware import SequentialMiddleware
 
         mw = SequentialMiddleware()
@@ -336,7 +358,8 @@ class TestSequentialMiddleware:
         msg = _make_message(chat_id=1, text="/stop_all")
 
         await mw(handler, msg, {})
-        abort_all_handler.assert_called_once()
+        handler.assert_called_once()
+        abort_all_handler.assert_not_called()
         abort_handler.assert_not_called()
 
     async def test_single_stop_uses_abort_not_abort_all(self) -> None:
@@ -350,7 +373,7 @@ class TestSequentialMiddleware:
         mw.set_abort_all_handler(abort_all_handler)
 
         handler = AsyncMock()
-        msg = _make_message(chat_id=1, text="stop")
+        msg = _make_message(chat_id=1, text="/stop")
 
         await mw(handler, msg, {})
         abort_handler.assert_called_once()
@@ -414,7 +437,7 @@ class TestSequentialMiddleware:
         mw.set_quick_command_handler(quick_handler)
 
         handler = AsyncMock(return_value="handled")
-        msg = _make_message(chat_id=1, text="/new")
+        msg = _make_message(chat_id=1, text="/restart")
 
         await mw(handler, msg, {})
         quick_handler.assert_not_called()
@@ -482,6 +505,10 @@ class TestIsQuickCommand:
             ("/memory", True),
             ("/cron", True),
             ("/diagnose", True),
+            ("/control", True),
+            ("/files", True),
+            ("/activity", True),
+            ("/help", True),
             ("/STATUS", True),
             ("  /status  ", True),
             ("/model", True),
@@ -491,9 +518,29 @@ class TestIsQuickCommand:
             ("/where", True),
             ("/leave", True),
             ("/leave -1001234567890", True),
-            ("/new", False),
-            ("/stop", False),
+            ("/new", True),
+            ("/stop", True),
             ("/restart", False),
+            ("Control Panel", True),
+            ("Choose Repo", True),
+            ("choose repo", True),
+            ("Repo", True),
+            ("Status", True),
+            ("Status Panel", False),
+            ("Attach Session", False),
+            ("repo", False),
+            ("attach", False),
+            ("terminal", False),
+            ("active", False),
+            ("new", False),
+            ("detached", False),
+            ("Repo: formazione", False),
+            ("Action: Preview Convert 019dc100", False),
+            ("Action: Preview Open 019dc103", False),
+            ("Action: Use 019dc100", False),
+            ("Preview Convert 019dc100", False),
+            ("Use deadbeef", False),
+            ("open file", False),
             ("hello", False),
             ("", False),
         ],
@@ -502,6 +549,23 @@ class TestIsQuickCommand:
         from ductor_bot.messenger.telegram.middleware import is_quick_command
 
         assert is_quick_command(text) == expected
+
+    async def test_reply_keyboard_label_bypasses_held_lock(self) -> None:
+        from ductor_bot.messenger.telegram.middleware import SequentialMiddleware
+
+        mw = SequentialMiddleware()
+        quick_handler = AsyncMock(return_value=True)
+        mw.set_quick_command_handler(quick_handler)
+        lock = mw.get_lock((1, None))
+        handler = AsyncMock()
+        msg = _make_message(chat_id=1, text="Control Panel")
+
+        async with lock:
+            await mw(handler, msg, {})
+
+        quick_handler.assert_awaited_once()
+        handler.assert_not_called()
+        assert not mw.has_pending(1)
 
 
 class TestQueueManagement:
@@ -660,7 +724,7 @@ class TestQueueManagement:
         task2 = asyncio.create_task(mw(queued_handler, msg2, {}))
         await asyncio.sleep(0.01)
 
-        stop_msg = _make_message(chat_id=1, text="stop")
+        stop_msg = _make_message(chat_id=1, text="/stop")
         stop_msg.message_id = 3
         await mw(AsyncMock(), stop_msg, {})
 

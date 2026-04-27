@@ -68,6 +68,10 @@ class DuctorPaths:
         return self.ductor_home / "logs"
 
     @property
+    def terminals_dir(self) -> Path:
+        return self.ductor_home / "terminals"
+
+    @property
     def cron_tasks_dir(self) -> Path:
         return self.workspace / "cron_tasks"
 

@@ -25,10 +25,24 @@ def _mock_process(*, pid: int = 1, returncode: int | None = None) -> MagicMock:
 def test_register_returns_tracked() -> None:
     reg = ProcessRegistry()
     proc = _mock_process(pid=42)
-    tracked = reg.register(chat_id=1, process=proc, label="main")
+    tracked = reg.register(
+        chat_id=1,
+        process=proc,
+        label="main",
+        provider="codex",
+        model="gpt-5.4",
+        cwd="C:/repo",
+        resume_session="sess-123",
+        visible=True,
+    )
     assert isinstance(tracked, TrackedProcess)
     assert tracked.chat_id == 1
     assert tracked.label == "main"
+    assert tracked.provider == "codex"
+    assert tracked.model == "gpt-5.4"
+    assert tracked.cwd == "C:/repo"
+    assert tracked.resume_session == "sess-123"
+    assert tracked.visible is True
 
 
 def test_unregister_removes_process() -> None:
@@ -55,6 +69,73 @@ async def test_kill_all() -> None:
     assert count == 1
 
 
+async def test_kill_all_preserves_persistent_terminals() -> None:
+    reg = ProcessRegistry()
+    run_proc = _mock_process(pid=10)
+    terminal_proc = _mock_process(pid=11)
+    run = reg.register(chat_id=1, process=run_proc, label="main")
+    terminal = reg.register(
+        chat_id=1,
+        process=terminal_proc,
+        label="terminal:codex",
+        busy=False,
+        persistent=True,
+    )
+
+    with patch(
+        "ductor_bot.cli.process_registry._kill_processes",
+        new_callable=AsyncMock,
+        return_value=1,
+    ) as kill:
+        count = await reg.kill_all(chat_id=1)
+
+    assert count == 1
+    kill.assert_awaited_once_with([run])
+    assert reg.list_active(chat_id=1) == [terminal]
+    assert reg.has_active(1) is False
+
+
+async def test_kill_all_with_topic_id_keeps_other_topics() -> None:
+    reg = ProcessRegistry()
+    topic_a = reg.register(chat_id=1, process=_mock_process(pid=10), label="main", topic_id=10)
+    topic_b = reg.register(chat_id=1, process=_mock_process(pid=11), label="main", topic_id=20)
+
+    with patch(
+        "ductor_bot.cli.process_registry._kill_processes",
+        new_callable=AsyncMock,
+        return_value=1,
+    ) as kill:
+        count = await reg.kill_all(chat_id=1, topic_id=10)
+
+    assert count == 1
+    kill.assert_awaited_once_with([topic_a])
+    assert reg.list_active(chat_id=1) == [topic_b]
+    assert reg.has_active(1, topic_id=10) is False
+    assert reg.has_active(1, topic_id=20) is True
+
+
+async def test_kill_all_active_includes_persistent_terminals() -> None:
+    reg = ProcessRegistry()
+    reg.register(chat_id=1, process=_mock_process(pid=10), label="main")
+    reg.register(
+        chat_id=1,
+        process=_mock_process(pid=11),
+        label="terminal:codex",
+        busy=False,
+        persistent=True,
+    )
+
+    with patch(
+        "ductor_bot.cli.process_registry._kill_processes",
+        new_callable=AsyncMock,
+        return_value=2,
+    ):
+        count = await reg.kill_all_active()
+
+    assert count == 2
+    assert reg.list_active(chat_id=1) == []
+
+
 async def test_kill_all_sets_aborted() -> None:
     reg = ProcessRegistry()
     proc = _mock_process()
@@ -71,6 +152,24 @@ def test_clear_abort() -> None:
     assert reg.was_aborted(1) is True
     reg.clear_abort(1)
     assert reg.was_aborted(1) is False
+
+
+def test_interrupt_all_skips_idle_terminal() -> None:
+    reg = ProcessRegistry()
+    reg.register(chat_id=1, process=_mock_process(pid=10), label="main", busy=True)
+    reg.register(
+        chat_id=1,
+        process=_mock_process(pid=11),
+        label="terminal:codex",
+        busy=False,
+        persistent=True,
+    )
+
+    with patch("ductor_bot.cli.process_registry.interrupt_process") as interrupt:
+        count = reg.interrupt_all(1)
+
+    assert count == 1
+    interrupt.assert_called_once_with(10)
 
 
 async def test_kill_all_empty_returns_zero() -> None:
@@ -148,6 +247,30 @@ def test_register_stores_topic_id() -> None:
     proc = _mock_process(pid=50)
     tracked = reg.register(chat_id=1, process=proc, label="main", topic_id=42)
     assert tracked.topic_id == 42
+
+
+def test_list_active_returns_metadata() -> None:
+    reg = ProcessRegistry()
+    proc = _mock_process(pid=88)
+    reg.register(
+        chat_id=1,
+        process=proc,
+        label="main",
+        provider="claude",
+        model="opus",
+        cwd="C:/work",
+        resume_session="claude-sid",
+        visible=False,
+    )
+
+    active = reg.list_active(chat_id=1)
+
+    assert len(active) == 1
+    assert active[0].provider == "claude"
+    assert active[0].model == "opus"
+    assert active[0].cwd == "C:/work"
+    assert active[0].resume_session == "claude-sid"
+    assert active[0].visible is False
 
 
 def test_register_topic_id_defaults_to_none() -> None:

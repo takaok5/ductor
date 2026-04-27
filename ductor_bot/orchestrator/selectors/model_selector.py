@@ -273,7 +273,10 @@ async def switch_model(  # noqa: C901
     )
 
     if not same_model:
-        await orch._process_registry.kill_all(key.chat_id)
+        if key.topic_id is None:
+            await orch._process_registry.kill_all(key.chat_id)
+        else:
+            await orch._process_registry.kill_all(key.chat_id, topic_id=key.topic_id)
         if active_session is not None:
             await orch._sessions.sync_session_target(
                 active_session,

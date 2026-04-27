@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import CallbackQuery, Chat, Message, User
+from aiogram.types import CallbackQuery, Chat, Message, ReplyKeyboardMarkup, User
 
 from ductor_bot.config import AgentConfig, StreamingConfig
 
@@ -21,11 +21,13 @@ def _make_config(
     *,
     streaming_enabled: bool = True,
     user_ids: list[int] | None = None,
+    group_ids: list[int] | None = None,
     group_mention_only: bool = False,
 ) -> AgentConfig:
     return AgentConfig(
         telegram_token="test:token",
         allowed_user_ids=user_ids or [100],
+        allowed_group_ids=group_ids or [],
         streaming=StreamingConfig(enabled=streaming_enabled),
         group_mention_only=group_mention_only,
     )
@@ -49,6 +51,7 @@ def _make_tg_bot(
         bot_instance.edit_message_reply_markup = AsyncMock()
         bot_instance.edit_message_text = AsyncMock()
         bot_instance.send_message = AsyncMock()
+        bot_instance.delete_message = AsyncMock()
         bot_instance.send_photo = AsyncMock()
         bot_instance.send_chat_action = AsyncMock()
         bot_instance.delete_webhook = AsyncMock()
@@ -155,6 +158,10 @@ def _make_callback_query(
     return cb
 
 
+def _inline_button_texts(markup: object) -> list[str]:
+    return [button.text for row in markup.inline_keyboard for button in row]
+
+
 # ---------------------------------------------------------------------------
 # Init & lifecycle (existing)
 # ---------------------------------------------------------------------------
@@ -169,6 +176,39 @@ class TestTelegramBotInit:
     def test_registers_command_handlers(self) -> None:
         tg_bot, _ = _make_tg_bot()
         assert len(tg_bot._dp.sub_routers) > 0
+
+    def test_generic_router_commands_cover_visible_mobile_commands(self) -> None:
+        from ductor_bot.messenger.telegram.app import _generic_router_commands
+
+        commands = set(_generic_router_commands("main"))
+        assert {"repo", "active", "terminal", "attach", "status", "model"} <= commands
+        assert {"repos", "projects", "detach"} <= commands
+        assert {"new", "stop", "help"}.isdisjoint(commands)
+        assert {"agents", "agent_start", "agent_stop", "agent_restart"} <= commands
+
+    def test_generic_router_commands_hide_multiagent_on_worker(self) -> None:
+        from ductor_bot.messenger.telegram.app import _generic_router_commands
+
+        commands = set(_generic_router_commands("worker"))
+        assert {"agents", "agent_start", "agent_stop", "agent_restart"}.isdisjoint(commands)
+
+    def test_quick_command_lock_classification(self) -> None:
+        from ductor_bot.messenger.telegram.app import (
+            _quick_command_needs_lock,
+            _reply_keyboard_command_needs_lock,
+        )
+
+        assert _quick_command_needs_lock("/model gpt-5.5") is True
+        assert _quick_command_needs_lock("/repo C:/work/project") is True
+        assert _quick_command_needs_lock("/attach codex abc123") is True
+        assert _quick_command_needs_lock("/detach") is True
+        assert _quick_command_needs_lock("/new") is True
+        assert _quick_command_needs_lock("/terminal") is True
+        assert _quick_command_needs_lock("/model") is False
+        assert _quick_command_needs_lock("/repo") is False
+        assert _reply_keyboard_command_needs_lock("/detach") is True
+        assert _reply_keyboard_command_needs_lock("/new") is True
+        assert _reply_keyboard_command_needs_lock("/status") is False
 
     def test_registers_callback_query_handler(self) -> None:
         tg_bot, _ = _make_tg_bot()
@@ -386,6 +426,11 @@ class TestSendWelcomeImage:
 
         assert result is True
         bot_instance.send_photo.assert_called_once()
+        send_kwargs = bot_instance.send_photo.call_args.kwargs
+        assert isinstance(send_kwargs["reply_markup"], ReplyKeyboardMarkup)
+        assert send_kwargs["reply_markup"].keyboard[0][0].text == "Control Panel"
+        bot_instance.edit_message_reply_markup.assert_called_once()
+        assert bot_instance.edit_message_reply_markup.call_args.kwargs["reply_markup"] is kb
 
     async def test_returns_false_on_bad_request(self) -> None:
         tg_bot, bot_instance = _make_tg_bot()
@@ -516,6 +561,328 @@ class TestOnMessage:
             msg, SessionKey(chat_id=1), "clean text", thread_id=None
         )
 
+    async def test_old_dynamic_keyboard_label_is_treated_as_prompt(self) -> None:
+        tg_bot, _bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        tg_bot._orchestrator = orch
+
+        msg = _make_message(text="Repo: formazione")
+
+        with patch.object(tg_bot, "_handle_streaming", new_callable=AsyncMock) as mock_stream:
+            await tg_bot._on_message(msg)
+
+        from ductor_bot.session.key import SessionKey
+
+        mock_stream.assert_awaited_once_with(
+            msg,
+            SessionKey(chat_id=1),
+            "Repo: formazione",
+            thread_id=None,
+        )
+        orch.handle_message.assert_not_awaited()
+        orch.handle_message_streaming.assert_not_called()
+
+    async def test_quick_reply_keyboard_label_routes_to_action_specific_panel(self) -> None:
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        tg_bot._orchestrator = orch
+
+        msg = _make_message(text="Files")
+
+        handled = await tg_bot._on_quick_command(1, msg)
+
+        from ductor_bot.session.key import SessionKey
+
+        assert handled is True
+        orch.handle_message.assert_awaited_once_with(SessionKey(chat_id=1), "/files")
+        text = bot_instance.send_message.call_args.kwargs["text"]
+        assert "Files changed" in text
+        assert "Context:" in text
+        assert "Next:" in text
+        markup = bot_instance.send_message.call_args.kwargs["reply_markup"]
+        assert markup is not None
+        assert _inline_button_texts(markup) == [
+            "Show Diff",
+            "Refresh",
+            "Control Panel",
+            "Activity",
+        ]
+
+    async def test_reply_keyboard_help_label_uses_contextual_interactive_panel(self) -> None:
+        tg_bot, _ = _make_tg_bot()
+        orch = _make_orchestrator()
+        tg_bot._orchestrator = orch
+        msg = _make_message(text="Help")
+
+        with patch("ductor_bot.messenger.telegram.app.send_rich", new_callable=AsyncMock) as mock_send:
+            handled = await tg_bot._on_quick_command(1, msg)
+
+        assert handled is True
+        orch.handle_message.assert_not_awaited()
+        text = mock_send.call_args.args[2]
+        assert "Help menu" in text
+        assert "Context:" in text
+        assert "Next:" in text
+        markup = mock_send.call_args.args[3].reply_markup
+        assert markup is not None
+        assert _inline_button_texts(markup) == [
+            "Status",
+            "Repo",
+            "Attach Center",
+            "Open Windows",
+            "Session Tools",
+            "Model",
+        ]
+
+    async def test_reply_keyboard_control_label_routes_to_control_command(self) -> None:
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator(handle_message_text="Control Panel")
+        tg_bot._orchestrator = orch
+        msg = _make_message(text="Control Panel")
+
+        handled = await tg_bot._on_quick_command(1, msg)
+
+        from ductor_bot.session.key import SessionKey
+
+        assert handled is True
+        orch.handle_message.assert_awaited_once_with(SessionKey(chat_id=1), "/control")
+        assert "Control Panel" in bot_instance.send_message.call_args.kwargs["text"]
+
+    async def test_inline_repo_label_message_routes_to_repo_panel_not_prompt(self) -> None:
+        tg_bot, _bot_instance = _make_tg_bot()
+        orch = _make_orchestrator(handle_message_text="Repository controls")
+        tg_bot._orchestrator = orch
+        msg = _make_message(text="Choose Repo")
+
+        with patch.object(tg_bot, "_handle_streaming", new_callable=AsyncMock) as mock_stream:
+            await tg_bot._on_message(msg)
+
+        from ductor_bot.session.key import SessionKey
+
+        mock_stream.assert_not_awaited()
+        orch.handle_message.assert_awaited_once_with(SessionKey(chat_id=1), "/repo")
+
+    async def test_diff_callback_routes_to_diff_selector(self) -> None:
+        from ductor_bot.orchestrator.selectors.models import SelectorResponse
+        from ductor_bot.session.key import SessionKey
+
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        tg_bot._orchestrator = orch
+
+        with patch(
+            "ductor_bot.orchestrator.selectors.diff_selector.handle_diff_callback",
+            new_callable=AsyncMock,
+            return_value=SelectorResponse(text="Diff Summary"),
+        ) as mock_handler:
+            await tg_bot._route_prefix_callback(SessionKey(chat_id=1), 99, "df:summary")
+
+        mock_handler.assert_awaited_once_with(orch, SessionKey(chat_id=1), "df:summary")
+        assert "Diff Summary" in bot_instance.edit_message_text.call_args.kwargs["text"]
+
+    async def test_activity_callback_routes_to_activity_selector(self) -> None:
+        from ductor_bot.orchestrator.selectors.models import SelectorResponse
+        from ductor_bot.session.key import SessionKey
+
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        tg_bot._orchestrator = orch
+
+        with patch(
+            "ductor_bot.orchestrator.selectors.activity_selector.handle_activity_callback",
+            new_callable=AsyncMock,
+            return_value=SelectorResponse(text="Activity Feed"),
+        ) as mock_handler:
+            await tg_bot._route_prefix_callback(SessionKey(chat_id=1), 99, "act:refresh")
+
+        mock_handler.assert_awaited_once_with(orch, SessionKey(chat_id=1), "act:refresh")
+        assert "Activity Feed" in bot_instance.edit_message_text.call_args.kwargs["text"]
+
+    async def test_mobile_run_summary_sends_diff_actions_when_files_changed(self) -> None:
+        from ductor_bot.orchestrator.selectors.git_changes import ChangedFile, ChangedFiles
+        from ductor_bot.session.key import SessionKey
+
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        session = MagicMock(repo_name="ductor", repo_path="C:/temp/ductor")
+        orch._sessions.get_active = AsyncMock(return_value=session)
+        tg_bot._orchestrator = orch
+
+        with patch(
+            "ductor_bot.messenger.telegram.app.get_changed_files",
+            return_value=ChangedFiles(is_git_repo=True, files=[ChangedFile("M", "app.py")]),
+        ):
+            await tg_bot._send_mobile_run_summary(SessionKey(chat_id=1), thread_id=22)
+
+        bot_instance.send_message.assert_awaited_once()
+        text = bot_instance.send_message.call_args.kwargs["text"]
+        assert "Run completed" in text
+        assert "Changed files: 1" in text
+        markup = bot_instance.send_message.call_args.kwargs["reply_markup"]
+        assert _inline_button_texts(markup) == ["Show Diff", "Files", "Control Panel"]
+        assert bot_instance.send_message.call_args.kwargs["message_thread_id"] == 22
+
+    async def test_repo_switch_from_dirty_repo_asks_confirmation(self) -> None:
+        from ductor_bot.orchestrator.selectors.git_changes import ChangedFile, ChangedFiles
+        from ductor_bot.session.key import SessionKey
+
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        session = MagicMock(repo_name="ductor", repo_path="C:/temp/ductor")
+        orch._sessions.get_active = AsyncMock(return_value=session)
+        tg_bot._orchestrator = orch
+
+        with (
+            patch(
+                "ductor_bot.messenger.telegram.app.get_changed_files",
+                return_value=ChangedFiles(is_git_repo=True, files=[ChangedFile("M", "app.py")]),
+            ),
+            patch(
+                "ductor_bot.orchestrator.selectors.repo_selector.handle_repo_callback",
+                new_callable=AsyncMock,
+            ) as mock_callback,
+        ):
+            await tg_bot._handle_repo_selector(SessionKey(chat_id=1), 99, "rsc:s:other")
+
+        mock_callback.assert_not_awaited()
+        edit_kwargs = bot_instance.edit_message_text.call_args.kwargs
+        assert "Switch repository?" in edit_kwargs["text"]
+        assert edit_kwargs["reply_markup"].inline_keyboard[0][0].callback_data == "rsc:confirm_s:other"
+
+    async def test_detach_visible_attachment_asks_confirmation(self) -> None:
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        session = MagicMock(attached_visible=True, attached_label="terminal:codex")
+        orch._sessions.get_active = AsyncMock(return_value=session)
+        tg_bot._orchestrator = orch
+
+        from ductor_bot.session.key import SessionKey
+
+        await tg_bot._handle_keyboard_quick_command(SessionKey(chat_id=1), 99, "detach")
+
+        orch.handle_message.assert_not_awaited()
+        edit_kwargs = bot_instance.edit_message_text.call_args.kwargs
+        assert "Detach visible session?" in edit_kwargs["text"]
+        assert edit_kwargs["reply_markup"].inline_keyboard[0][0].callback_data == "qk:detach:yes"
+
+    async def test_reply_keyboard_session_label_opens_session_help(self) -> None:
+        from ductor_bot.session.key import SessionKey
+
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        session = MagicMock(repo_name="formazione", repo_path="C:/FORMAZIONE_APP")
+        orch._sessions.get_active = AsyncMock(return_value=session)
+        tg_bot._orchestrator = orch
+
+        await tg_bot._handle_keyboard_quick_command(SessionKey(chat_id=1), 99, "session")
+
+        edit_kwargs = bot_instance.edit_message_text.call_args.kwargs
+        assert "Session tools" in edit_kwargs["text"]
+        assert "Context:" in edit_kwargs["text"]
+        assert "Next:" in edit_kwargs["text"]
+        assert "/session usage" in edit_kwargs["text"]
+        markup = edit_kwargs["reply_markup"]
+        assert markup is not None
+        assert _inline_button_texts(markup) == [
+            "Sessions",
+            "Active Runs",
+            "Attach Center",
+            "Status",
+        ]
+
+    async def test_reply_keyboard_sessions_label_uses_contextual_panel(self) -> None:
+        from ductor_bot.session.key import SessionKey
+
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        tg_bot._orchestrator = orch
+
+        await tg_bot._handle_keyboard_quick_command(SessionKey(chat_id=1), 99, "sessions")
+
+        orch.handle_message.assert_awaited_once_with(SessionKey(chat_id=1), "/sessions")
+        text = bot_instance.edit_message_text.call_args.kwargs["text"]
+        assert "Session manager" in text
+        assert "Context:" in text
+        assert "Next:" in text
+        markup = bot_instance.edit_message_text.call_args.kwargs["reply_markup"]
+        assert markup is not None
+        assert _inline_button_texts(markup) == [
+            "Session Tools",
+            "Attach Center",
+            "Active Runs",
+            "Status",
+        ]
+
+    async def test_reply_keyboard_new_chat_asks_confirmation(self) -> None:
+        from ductor_bot.session.key import SessionKey
+
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        tg_bot._orchestrator = orch
+
+        await tg_bot._handle_keyboard_quick_callback(
+            SessionKey(chat_id=1),
+            message_id=99,
+            data="qk:new:confirm",
+        )
+
+        orch.handle_message.assert_not_awaited()
+        text = bot_instance.edit_message_text.call_args.kwargs["text"]
+        assert "Start a new chat?" in text
+        assert "Context:" in text
+        assert "Next:" in text
+        markup = bot_instance.edit_message_text.call_args.kwargs["reply_markup"]
+        assert markup.inline_keyboard[0][0].callback_data == "qk:new:yes:main"
+
+    async def test_keyboard_quick_status_callback_edits_with_navigation(self) -> None:
+        from ductor_bot.session.key import SessionKey
+
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        tg_bot._orchestrator = orch
+
+        await tg_bot._handle_keyboard_quick_callback(
+            SessionKey(chat_id=1),
+            message_id=99,
+            data="qk:cmd:status",
+        )
+
+        orch.handle_message.assert_awaited_once_with(SessionKey(chat_id=1), "/status")
+        edit_kwargs = bot_instance.edit_message_text.call_args.kwargs
+        assert "Status panel" in edit_kwargs["text"]
+        assert "Context:" in edit_kwargs["text"]
+        assert "Next:" in edit_kwargs["text"]
+        assert _inline_button_texts(edit_kwargs["reply_markup"]) == [
+            "Attach Center",
+            "Open Windows",
+            "Active Runs",
+            "Session Tools",
+            "Repo",
+            "Model",
+        ]
+
+    async def test_stale_session_keyboard_label_is_treated_as_prompt(self) -> None:
+        from ductor_bot.messenger.telegram import sender
+        from ductor_bot.session.key import SessionKey
+
+        sender._SESSION_ACTION_CACHE.clear()
+        tg_bot, _bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        tg_bot._orchestrator = orch
+        msg = _make_message(text="Action: Use 019dc100")
+
+        with patch.object(tg_bot, "_handle_streaming", new_callable=AsyncMock) as mock_stream:
+            await tg_bot._on_message(msg)
+
+        mock_stream.assert_awaited_once_with(
+            msg,
+            SessionKey(chat_id=1),
+            "Action: Use 019dc100",
+            thread_id=None,
+        )
+        orch.handle_message.assert_not_awaited()
+        orch.handle_message_streaming.assert_not_called()
+
 
 # ---------------------------------------------------------------------------
 # _resolve_text
@@ -620,13 +987,15 @@ class TestHandleStreaming:
         from ductor_bot.session.key import SessionKey
 
         key = SessionKey(chat_id=1)
-        with patch(
-            "ductor_bot.messenger.telegram.app.run_streaming_message", new_callable=AsyncMock
-        ) as mock_run:
+        with (
+            patch("ductor_bot.messenger.telegram.app.run_streaming_message", new_callable=AsyncMock) as mock_run,
+            patch.object(tg_bot, "_push_contextual_reply_keyboard", new_callable=AsyncMock) as mock_refresh,
+        ):
             mock_run.return_value = "Fallback"
             await tg_bot._handle_streaming(msg, key, "test")
 
         mock_run.assert_awaited_once()
+        mock_refresh.assert_awaited_once_with(key, thread_id=None)
         dispatch = mock_run.call_args.args[0]
         assert dispatch.key.chat_id == 1
         assert dispatch.text == "test"
@@ -644,13 +1013,15 @@ class TestHandleStreaming:
         from ductor_bot.session.key import SessionKey
 
         key = SessionKey(chat_id=1)
-        with patch(
-            "ductor_bot.messenger.telegram.app.run_streaming_message", new_callable=AsyncMock
-        ) as mock_run:
+        with (
+            patch("ductor_bot.messenger.telegram.app.run_streaming_message", new_callable=AsyncMock) as mock_run,
+            patch.object(tg_bot, "_push_contextual_reply_keyboard", new_callable=AsyncMock) as mock_refresh,
+        ):
             mock_run.return_value = "Streamed <file:/tmp/out.png>"
             await tg_bot._handle_streaming(msg, key, "test")
 
         mock_run.assert_awaited_once()
+        mock_refresh.assert_awaited_once_with(key, thread_id=None)
         dispatch = mock_run.call_args.args[0]
         assert dispatch.key.chat_id == 1
         assert dispatch.text == "test"
@@ -674,7 +1045,7 @@ class TestCallbackQueryHandler:
         tg_bot, bot_instance = _make_tg_bot()
         tg_bot._orchestrator = _make_orchestrator()
 
-        cb = _make_callback_query(data="No", message_id=99)
+        cb = _make_callback_query(data="ans:No", message_id=99)
         await tg_bot._on_callback_query(cb)
 
         bot_instance.edit_message_text.assert_called_once()
@@ -683,6 +1054,7 @@ class TestCallbackQueryHandler:
         assert call_kwargs.kwargs["message_id"] == 99
         assert call_kwargs.kwargs["reply_markup"] is None
         assert "[USER ANSWER] No" in call_kwargs.kwargs["text"]
+        assert "ans:No" not in call_kwargs.kwargs["text"]
 
     async def test_callback_indicator_fallback_on_bad_request(self) -> None:
         tg_bot, bot_instance = _make_tg_bot()
@@ -691,7 +1063,7 @@ class TestCallbackQueryHandler:
         bot_instance.edit_message_text = AsyncMock(
             side_effect=TelegramBadRequest(method=MagicMock(), message="too long")
         )
-        cb = _make_callback_query(data="Click", message_id=50)
+        cb = _make_callback_query(data="ans:Click", message_id=50)
         await tg_bot._on_callback_query(cb)
 
         bot_instance.edit_message_reply_markup.assert_called_once_with(
@@ -702,7 +1074,7 @@ class TestCallbackQueryHandler:
         tg_bot, bot_instance = _make_tg_bot()
         tg_bot._orchestrator = _make_orchestrator()
 
-        cb = _make_callback_query(data="Click", message_id=60, msg_text=None, msg_html_text=None)
+        cb = _make_callback_query(data="ans:Click", message_id=60, msg_text=None, msg_html_text=None)
         await tg_bot._on_callback_query(cb)
 
         bot_instance.edit_message_text.assert_not_called()
@@ -715,7 +1087,7 @@ class TestCallbackQueryHandler:
         orch = _make_orchestrator()
         tg_bot._orchestrator = orch
 
-        cb = _make_callback_query(data="Approve")
+        cb = _make_callback_query(data="ans:Approve")
         await tg_bot._on_callback_query(cb)
 
         from ductor_bot.session.key import SessionKey
@@ -724,6 +1096,18 @@ class TestCallbackQueryHandler:
         call_args = orch.handle_message_streaming.call_args
         assert call_args[0][0] == SessionKey(chat_id=1)
         assert call_args[0][1] == "Approve"
+
+    async def test_unknown_callback_fails_closed_without_provider_prompt(self) -> None:
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        tg_bot._orchestrator = orch
+
+        cb = _make_callback_query(data="Approve")
+        await tg_bot._on_callback_query(cb)
+
+        orch.handle_message_streaming.assert_not_called()
+        bot_instance.edit_message_text.assert_called_once()
+        assert "Button expired" in bot_instance.edit_message_text.call_args.kwargs["text"]
 
     async def test_callback_ignores_empty_data(self) -> None:
         tg_bot, _ = _make_tg_bot()
@@ -799,12 +1183,412 @@ class TestCallbackQueryHandler:
         bot_instance.edit_message_text.assert_called_once()
         orch.handle_message_streaming.assert_not_called()
 
+    async def test_repo_selector_selection_refreshes_reply_keyboard(self) -> None:
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        session = MagicMock(repo_name="ductor", repo_path="C:/temp/ductor", attached_label=None)
+        orch._sessions.get_active = AsyncMock(return_value=session)
+        orch.is_chat_busy.return_value = False
+        tg_bot._orchestrator = orch
+
+        from ductor_bot.orchestrator.selectors.models import SelectorResponse
+
+        with (
+            patch(
+                "ductor_bot.orchestrator.selectors.repo_selector.handle_repo_callback",
+                new_callable=AsyncMock,
+                return_value=SelectorResponse(text="Repository switched"),
+            ),
+            patch(
+                "ductor_bot.messenger.telegram.app.edit_selector_response",
+                new_callable=AsyncMock,
+            ),
+            patch(
+                "ductor_bot.messenger.telegram.sender.discover_external_sessions",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+            patch(
+                "ductor_bot.messenger.telegram.sender.get_git_branch",
+                new=AsyncMock(return_value="main"),
+            ),
+        ):
+            from ductor_bot.session.key import SessionKey
+
+            await tg_bot._handle_repo_selector(
+                SessionKey(chat_id=1),
+                message_id=56,
+                data="rsc:s:ductor",
+            )
+
+        bot_instance.send_message.assert_awaited_once()
+        assert "Tip:" in bot_instance.send_message.call_args.kwargs["text"]
+        assert "Attach Session" in bot_instance.send_message.call_args.kwargs["text"]
+        markup = bot_instance.send_message.call_args.kwargs["reply_markup"]
+        assert markup.keyboard[0][0].text == "Control Panel"
+
+    async def test_repo_selector_selection_reports_busy_when_chat_lock_held(self) -> None:
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        tg_bot._orchestrator = orch
+
+        from ductor_bot.session.key import SessionKey
+
+        key = SessionKey(chat_id=1)
+        lock = tg_bot.sequential.get_lock(key.lock_key)
+
+        with (
+            patch(
+                "ductor_bot.orchestrator.selectors.repo_selector.handle_repo_callback",
+                new_callable=AsyncMock,
+            ) as mock_callback,
+            patch(
+                "ductor_bot.messenger.telegram.sender.discover_external_sessions",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+        ):
+            async with lock:
+                await tg_bot._handle_repo_selector(
+                    key,
+                    message_id=56,
+                    data="rsc:s:ductor",
+                )
+
+        mock_callback.assert_not_awaited()
+        bot_instance.send_message.assert_awaited_once()
+        assert "Chat busy" in bot_instance.send_message.call_args.kwargs["text"]
+
+    async def test_repo_selector_selection_reports_busy_when_orchestrator_busy(self) -> None:
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        orch.is_chat_busy.return_value = True
+        tg_bot._orchestrator = orch
+
+        from ductor_bot.session.key import SessionKey
+
+        with patch(
+            "ductor_bot.orchestrator.selectors.repo_selector.handle_repo_callback",
+            new_callable=AsyncMock,
+        ) as mock_callback:
+            await tg_bot._handle_repo_selector(
+                SessionKey(chat_id=1),
+                message_id=56,
+                data="rsc:s:ductor",
+            )
+
+        mock_callback.assert_not_awaited()
+        bot_instance.send_message.assert_awaited_once()
+        assert "Chat busy" in bot_instance.send_message.call_args.kwargs["text"]
+
+    async def test_session_selector_end_clears_named_attachment_and_refreshes_keyboard(self) -> None:
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        session = MagicMock(
+            repo_name="ductor",
+            repo_path="C:/temp/ductor",
+            model="gpt-5.5",
+            attached_label="ns:focus",
+            session_id="019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+        )
+        orch._sessions.get_active = AsyncMock(return_value=session)
+        orch._sessions.clear_attachment = AsyncMock()
+        orch.is_chat_busy.return_value = False
+        tg_bot._orchestrator = orch
+
+        from ductor_bot.orchestrator.selectors.models import SelectorResponse
+        from ductor_bot.session.key import SessionKey
+
+        key = SessionKey(chat_id=1, topic_id=22)
+        with (
+            patch(
+                "ductor_bot.orchestrator.selectors.session_selector.handle_session_callback",
+                new_callable=AsyncMock,
+                return_value=SelectorResponse(text="Ended"),
+            ) as mock_callback,
+            patch(
+                "ductor_bot.messenger.telegram.app.edit_selector_response",
+                new_callable=AsyncMock,
+            ),
+            patch(
+                "ductor_bot.messenger.telegram.sender.discover_external_sessions",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+        ):
+            await tg_bot._handle_session_selector(
+                key,
+                message_id=58,
+                data="nsc:end:focus",
+                thread_id=22,
+            )
+
+        mock_callback.assert_awaited_once_with(orch, 1, "nsc:end:focus")
+        orch._sessions.clear_attachment.assert_awaited_once_with(key)
+        bot_instance.send_message.assert_awaited_once()
+        assert bot_instance.send_message.call_args.kwargs["message_thread_id"] == 22
+
+    async def test_session_selector_end_reports_busy_when_topic_lock_held(self) -> None:
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        tg_bot._orchestrator = orch
+
+        from ductor_bot.session.key import SessionKey
+
+        key = SessionKey(chat_id=1, topic_id=22)
+        lock = tg_bot.sequential.get_lock(key.lock_key)
+        with patch(
+            "ductor_bot.orchestrator.selectors.session_selector.handle_session_callback",
+            new_callable=AsyncMock,
+        ) as mock_callback:
+            async with lock:
+                await tg_bot._handle_session_selector(
+                    key,
+                    message_id=58,
+                    data="nsc:end:focus",
+                    thread_id=22,
+                )
+
+        mock_callback.assert_not_awaited()
+        bot_instance.send_message.assert_awaited_once()
+        assert "Chat busy" in bot_instance.send_message.call_args.kwargs["text"]
+
+    async def test_task_cancel_refreshes_reply_keyboard(self) -> None:
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        orch.task_hub = MagicMock()
+        orch.is_chat_busy.return_value = False
+        tg_bot._orchestrator = orch
+
+        from ductor_bot.orchestrator.selectors.models import SelectorResponse
+        from ductor_bot.session.key import SessionKey
+
+        key = SessionKey(chat_id=1, topic_id=22)
+        with (
+            patch(
+                "ductor_bot.orchestrator.selectors.task_selector.handle_task_callback",
+                new_callable=AsyncMock,
+                return_value=SelectorResponse(text="Cancelled"),
+            ) as mock_callback,
+            patch(
+                "ductor_bot.messenger.telegram.app.edit_selector_response",
+                new_callable=AsyncMock,
+            ),
+            patch(
+                "ductor_bot.messenger.telegram.sender.discover_external_sessions",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+        ):
+            await tg_bot._handle_task_selector(
+                key,
+                message_id=59,
+                data="tsc:cancel:task-1",
+                thread_id=22,
+            )
+
+        mock_callback.assert_awaited_once_with(orch.task_hub, 1, "tsc:cancel:task-1")
+        bot_instance.send_message.assert_awaited_once()
+        assert bot_instance.send_message.call_args.kwargs["message_thread_id"] == 22
+
+    async def test_task_cancel_reports_busy_when_topic_lock_held(self) -> None:
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        orch.task_hub = MagicMock()
+        tg_bot._orchestrator = orch
+
+        from ductor_bot.session.key import SessionKey
+
+        key = SessionKey(chat_id=1, topic_id=22)
+        lock = tg_bot.sequential.get_lock(key.lock_key)
+        with patch(
+            "ductor_bot.orchestrator.selectors.task_selector.handle_task_callback",
+            new_callable=AsyncMock,
+        ) as mock_callback:
+            async with lock:
+                await tg_bot._handle_task_selector(
+                    key,
+                    message_id=59,
+                    data="tsc:cancel:task-1",
+                    thread_id=22,
+                )
+
+        mock_callback.assert_not_awaited()
+        bot_instance.send_message.assert_awaited_once()
+        assert "Chat busy" in bot_instance.send_message.call_args.kwargs["text"]
+
+    async def test_attach_confirm_refreshes_reply_keyboard(self) -> None:
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        session = MagicMock(repo_name="ductor", repo_path="C:/temp/ductor", attached_label="terminal:codex")
+        orch._sessions.get_active = AsyncMock(return_value=session)
+        orch.is_chat_busy.return_value = False
+        tg_bot._orchestrator = orch
+
+        from ductor_bot.orchestrator.selectors.models import SelectorResponse
+
+        with (
+            patch(
+                "ductor_bot.orchestrator.selectors.attach_selector.handle_attach_callback",
+                new_callable=AsyncMock,
+                return_value=SelectorResponse(text="Attached"),
+            ),
+            patch(
+                "ductor_bot.messenger.telegram.app.edit_selector_response",
+                new_callable=AsyncMock,
+            ),
+            patch(
+                "ductor_bot.messenger.telegram.sender.discover_external_sessions",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+        ):
+            from ductor_bot.session.key import SessionKey
+
+            await tg_bot._handle_attach_selector(
+                SessionKey(chat_id=1),
+                message_id=57,
+                data="asc:confirmwin:codex:019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+            )
+
+        bot_instance.send_message.assert_awaited_once()
+        assert "Tip:" in bot_instance.send_message.call_args.kwargs["text"]
+        assert "Open Windows" in bot_instance.send_message.call_args.kwargs["text"]
+        markup = bot_instance.send_message.call_args.kwargs["reply_markup"]
+        assert markup.keyboard[0][0].text == "Control Panel"
+
+    async def test_attach_refresh_refreshes_reply_keyboard(self) -> None:
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        session = MagicMock(repo_name="ductor", repo_path="C:/temp/ductor", attached_label=None)
+        orch._sessions.get_active = AsyncMock(return_value=session)
+        orch.is_chat_busy.return_value = False
+        tg_bot._orchestrator = orch
+
+        from ductor_bot.orchestrator.selectors.models import SelectorResponse
+        from ductor_bot.session.key import SessionKey
+
+        with (
+            patch(
+                "ductor_bot.orchestrator.selectors.attach_selector.handle_attach_callback",
+                new_callable=AsyncMock,
+                return_value=SelectorResponse(text="Attach Center"),
+            ),
+            patch(
+                "ductor_bot.messenger.telegram.app.edit_selector_response",
+                new_callable=AsyncMock,
+            ),
+            patch(
+                "ductor_bot.messenger.telegram.sender.discover_external_sessions",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+        ):
+            await tg_bot._handle_attach_selector(
+                SessionKey(chat_id=1),
+                message_id=57,
+                data="asc:r",
+            )
+
+        bot_instance.send_message.assert_awaited_once()
+        assert "Tastiera aggiornata" in bot_instance.send_message.call_args.kwargs["text"]
+
+    async def test_keyboard_refresh_tip_uses_thread_and_auto_deletes(self) -> None:
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        session = MagicMock(repo_name="ductor", repo_path="C:/temp/ductor", attached_label=None)
+        orch._sessions.get_active = AsyncMock(return_value=session)
+        orch.is_chat_busy.return_value = False
+        tg_bot._orchestrator = orch
+        sent = MagicMock()
+        sent.message_id = 88
+        bot_instance.send_message.return_value = sent
+
+        from ductor_bot.session.key import SessionKey
+
+        with patch("ductor_bot.messenger.telegram.app._KEYBOARD_TIP_DELETE_SECONDS", 0.0):
+            await tg_bot._push_contextual_reply_keyboard(SessionKey(chat_id=1), thread_id=22)
+            await asyncio.sleep(0.01)
+
+        assert bot_instance.send_message.call_args.kwargs["message_thread_id"] == 22
+        bot_instance.delete_message.assert_awaited_once_with(chat_id=1, message_id=88)
+
+    async def test_attach_preview_does_not_wait_for_chat_lock(self) -> None:
+        tg_bot, _bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        tg_bot._orchestrator = orch
+
+        from ductor_bot.orchestrator.selectors.models import SelectorResponse
+        from ductor_bot.session.key import SessionKey
+
+        key = SessionKey(chat_id=1)
+        lock = tg_bot.sequential.get_lock(key.lock_key)
+
+        with (
+            patch(
+                "ductor_bot.orchestrator.selectors.attach_selector.handle_attach_callback",
+                new_callable=AsyncMock,
+                return_value=SelectorResponse(text="Preview"),
+            ) as mock_callback,
+            patch(
+                "ductor_bot.messenger.telegram.app.edit_selector_response",
+                new_callable=AsyncMock,
+            ) as mock_edit,
+        ):
+            async with lock:
+                await tg_bot._handle_attach_selector(
+                    key,
+                    message_id=57,
+                    data="asc:previewwin:codex:019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+                )
+
+        mock_callback.assert_awaited_once()
+        mock_edit.assert_awaited_once()
+
+    async def test_attach_confirm_reports_busy_when_chat_lock_held(self) -> None:
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        session = MagicMock(repo_name="ductor", repo_path="C:/temp/ductor", attached_label=None)
+        orch._sessions.get_active = AsyncMock(return_value=session)
+        orch.is_chat_busy.return_value = True
+        tg_bot._orchestrator = orch
+
+        from ductor_bot.session.key import SessionKey
+
+        key = SessionKey(chat_id=1)
+        lock = tg_bot.sequential.get_lock(key.lock_key)
+
+        with patch(
+            "ductor_bot.orchestrator.selectors.attach_selector.handle_attach_callback",
+            new_callable=AsyncMock,
+        ) as mock_callback:
+            async with lock:
+                await tg_bot._handle_attach_selector(
+                    key,
+                    message_id=57,
+                    data="asc:confirmwin:codex:019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+                )
+
+        mock_callback.assert_not_awaited()
+        bot_instance.send_message.assert_awaited_once()
+        assert "Chat busy" in bot_instance.send_message.call_args.kwargs["text"]
+
+    async def test_expired_queue_cancel_updates_indicator(self) -> None:
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        tg_bot._orchestrator = orch
+
+        await tg_bot._handle_queue_cancel(1, 99, "mq:999")
+
+        bot_instance.edit_message_text.assert_awaited_once()
+        assert "already handled or expired" in bot_instance.edit_message_text.call_args.kwargs["text"]
+
     async def test_non_model_selector_callback_routes_normally(self) -> None:
         tg_bot, _ = _make_tg_bot()
         orch = _make_orchestrator()
         tg_bot._orchestrator = orch
 
-        cb = _make_callback_query(data="Approve")
+        cb = _make_callback_query(data="ans:Approve")
         await tg_bot._on_callback_query(cb)
         orch.handle_message_streaming.assert_called_once()
 
@@ -815,7 +1599,7 @@ class TestCallbackQueryHandler:
         orch = _make_orchestrator()
         tg_bot._orchestrator = orch
 
-        cb = _make_callback_query(data="test")
+        cb = _make_callback_query(data="ans:test")
         inaccessible = MagicMock(spec=InaccessibleMessage)
         cb.message = inaccessible
         await tg_bot._on_callback_query(cb)
@@ -827,7 +1611,7 @@ class TestCallbackQueryHandler:
         orch = _make_orchestrator(handle_message_text="Non-streamed")
         tg_bot._orchestrator = orch
 
-        cb = _make_callback_query(data="Approve")
+        cb = _make_callback_query(data="ans:Approve")
 
         with patch(
             "ductor_bot.messenger.telegram.app.run_non_streaming_message", new_callable=AsyncMock
@@ -840,29 +1624,29 @@ class TestCallbackQueryHandler:
         assert dispatch.key.chat_id == 1
         assert dispatch.text == "Approve"
 
-    async def test_welcome_callback_resolves_to_prompt(self) -> None:
+    async def test_welcome_callback_routes_to_local_command_panel(self) -> None:
         tg_bot, _ = _make_tg_bot()
         orch = _make_orchestrator()
         tg_bot._orchestrator = orch
 
-        cb = _make_callback_query(data="w:1")
+        cb = _make_callback_query(data="w:repo")
         await tg_bot._on_callback_query(cb)
 
-        orch.handle_message_streaming.assert_called_once()
-        sent_text = orch.handle_message_streaming.call_args[0][1]
-        assert "set up ductor.dev" in sent_text
+        orch.handle_message.assert_awaited_once()
+        assert orch.handle_message.await_args.args[1] == "/repo"
+        orch.handle_message_streaming.assert_not_called()
 
     async def test_welcome_callback_shows_button_label_in_indicator(self) -> None:
         tg_bot, bot_instance = _make_tg_bot()
         tg_bot._orchestrator = _make_orchestrator()
 
-        cb = _make_callback_query(data="w:1")
+        cb = _make_callback_query(data="w:repo")
         await tg_bot._on_callback_query(cb)
 
         call_kwargs = bot_instance.edit_message_text.call_args
         text = call_kwargs.kwargs["text"]
-        assert "Let&#x27;s get to know each other!" in text
-        assert "w:1" not in text
+        assert "Repo" in text
+        assert "w:repo" not in text
 
     async def test_welcome_callback_unknown_key_returns_early(self) -> None:
         tg_bot, _ = _make_tg_bot()
@@ -935,6 +1719,73 @@ class TestHandleModelSelector:
 
         # Should not raise
 
+    async def test_model_selection_refreshes_reply_keyboard(self) -> None:
+        from ductor_bot.orchestrator.selectors.models import SelectorResponse
+        from ductor_bot.session.key import SessionKey
+
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        session = MagicMock(
+            repo_name="ductor",
+            repo_path="C:/temp/ductor",
+            model="opus",
+            attached_label=None,
+            session_id="019dc100-fabd-7cf1-bacb-d9ea2d18a943",
+        )
+        orch._sessions.get_active = AsyncMock(return_value=session)
+        orch.is_chat_busy.return_value = False
+        tg_bot._orchestrator = orch
+        key = SessionKey(chat_id=1)
+
+        with (
+            patch(
+                "ductor_bot.orchestrator.selectors.model_selector.handle_model_callback",
+                new_callable=AsyncMock,
+                return_value=SelectorResponse(text="Model switched"),
+            ),
+            patch(
+                "ductor_bot.messenger.telegram.app.edit_selector_response",
+                new_callable=AsyncMock,
+            ),
+            patch(
+                "ductor_bot.messenger.telegram.sender.discover_external_sessions",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+        ):
+            await tg_bot._handle_model_selector(key, message_id=50, data="ms:m:opus")
+
+        bot_instance.send_message.assert_awaited_once()
+        markup = bot_instance.send_message.call_args.kwargs["reply_markup"]
+        assert markup.keyboard[0][0].text == "Control Panel"
+
+    async def test_model_selection_reports_busy_when_chat_lock_held(self) -> None:
+        from ductor_bot.session.key import SessionKey
+
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        tg_bot._orchestrator = orch
+        key = SessionKey(chat_id=1)
+        lock = tg_bot.sequential.get_lock(key.lock_key)
+
+        with (
+            patch(
+                "ductor_bot.orchestrator.selectors.model_selector.handle_model_callback",
+                new_callable=AsyncMock,
+            ) as mock_callback,
+            patch(
+                "ductor_bot.messenger.telegram.sender.discover_external_sessions",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+        ):
+            async with lock:
+                await tg_bot._handle_model_selector(key, message_id=50, data="ms:m:opus")
+
+        mock_callback.assert_not_awaited()
+        bot_instance.send_message.assert_awaited_once()
+        assert "Chat busy" in bot_instance.send_message.call_args.kwargs["text"]
+
 
 class TestHandleCronSelector:
     async def test_edits_message_in_place(self) -> None:
@@ -954,7 +1805,9 @@ class TestHandleCronSelector:
             new_callable=AsyncMock,
             return_value=resp,
         ):
-            await tg_bot._handle_cron_selector(chat_id=1, message_id=60, data="crn:r:0")
+            from ductor_bot.session.key import SessionKey
+
+            await tg_bot._handle_cron_selector(SessionKey(chat_id=1), message_id=60, data="crn:r:0")
 
         from aiogram.enums import ParseMode
 
@@ -984,9 +1837,35 @@ class TestHandleCronSelector:
             new_callable=AsyncMock,
             return_value=resp,
         ):
-            await tg_bot._handle_cron_selector(chat_id=1, message_id=60, data="crn:r:0")
+            from ductor_bot.session.key import SessionKey
+
+            await tg_bot._handle_cron_selector(SessionKey(chat_id=1), message_id=60, data="crn:r:0")
 
         # Should not raise
+
+    async def test_cron_toggle_reports_busy_when_topic_lock_held(self) -> None:
+        from ductor_bot.session.key import SessionKey
+
+        tg_bot, bot_instance = _make_tg_bot()
+        tg_bot._orchestrator = _make_orchestrator()
+        key = SessionKey(chat_id=1, topic_id=22)
+        lock = tg_bot.sequential.get_lock(key.lock_key)
+
+        with patch(
+            "ductor_bot.orchestrator.selectors.cron_selector.handle_cron_callback",
+            new_callable=AsyncMock,
+        ) as mock_callback:
+            async with lock:
+                await tg_bot._handle_cron_selector(
+                    key,
+                    message_id=60,
+                    data="crn:t:0:0:deadbeef",
+                    thread_id=22,
+                )
+
+        mock_callback.assert_not_awaited()
+        bot_instance.send_message.assert_awaited_once()
+        assert "Chat busy" in bot_instance.send_message.call_args.kwargs["text"]
 
 
 # ---------------------------------------------------------------------------
@@ -1019,18 +1898,45 @@ class TestCommandHandlers:
 
         mock_cmd.assert_called_once_with(orch, tg_bot.bot_instance, msg)
 
-    @patch("ductor_bot.messenger.telegram.app.handle_new_session", new_callable=AsyncMock)
-    async def test_on_new_calls_handle_new_session(self, mock_new: AsyncMock) -> None:
-        tg_bot, _ = _make_tg_bot()
+    async def test_on_new_asks_for_confirmation(self) -> None:
+        tg_bot, bot_instance = _make_tg_bot()
         orch = _make_orchestrator()
         tg_bot._orchestrator = orch
-        msg = _make_message()
+        msg = _make_message(text="/status")
 
         await tg_bot._on_new(msg)
 
-        mock_new.assert_called_once_with(
-            orch, tg_bot.bot_instance, msg, topic_names=tg_bot._topic_names
+        orch.handle_message.assert_not_awaited()
+        markup = bot_instance.send_message.call_args.kwargs["reply_markup"]
+        assert markup.inline_keyboard[0][0].callback_data == "qk:new:yes:main"
+
+    async def test_keyboard_new_confirm_resets_after_confirmation(self) -> None:
+        from ductor_bot.session.key import SessionKey
+
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator(handle_message_text="New chat started")
+        tg_bot._orchestrator = orch
+
+        await tg_bot._handle_keyboard_quick_callback(
+            SessionKey(chat_id=1),
+            message_id=55,
+            data="qk:new:yes:main",
         )
+
+        orch.handle_message.assert_awaited_once_with(SessionKey(chat_id=1), "/new")
+        assert "New chat started" in bot_instance.edit_message_text.call_args.kwargs["text"]
+
+    async def test_on_stop_all_asks_for_confirmation(self) -> None:
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        tg_bot._orchestrator = orch
+        msg = _make_message(text="/stop_all")
+
+        await tg_bot._on_stop_all(msg)
+
+        orch.abort_all.assert_not_called()
+        markup = bot_instance.send_message.call_args.kwargs["reply_markup"]
+        assert markup.inline_keyboard[0][0].callback_data == "qk:stopall:yes"
 
     @patch(
         "ductor_bot.messenger.telegram.app.handle_abort", new_callable=AsyncMock, return_value=True
@@ -1050,12 +1956,104 @@ class TestCommandHandlers:
         tg_bot, _ = _make_tg_bot()
         orch = _make_orchestrator()
         tg_bot._orchestrator = orch
-        msg = _make_message()
+        msg = _make_message(text="/status")
 
         result = await tg_bot._on_quick_command(1, msg)
 
         assert result is True
         mock_cmd.assert_called_once()
+
+    @patch("ductor_bot.messenger.telegram.app.handle_command", new_callable=AsyncMock)
+    async def test_on_quick_stop_all_asks_confirmation(self, mock_cmd: AsyncMock) -> None:
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        tg_bot._orchestrator = orch
+        msg = _make_message(text="/stop_all")
+
+        result = await tg_bot._on_quick_command(1, msg)
+
+        assert result is True
+        mock_cmd.assert_not_called()
+        orch.abort_all.assert_not_called()
+        markup = bot_instance.send_message.call_args.kwargs["reply_markup"]
+        assert markup.inline_keyboard[0][0].callback_data == "qk:stopall:yes"
+
+    @patch("ductor_bot.messenger.telegram.app.handle_command", new_callable=AsyncMock)
+    async def test_on_quick_command_reports_busy_for_state_change(self, mock_cmd: AsyncMock) -> None:
+        from ductor_bot.session.key import SessionKey
+
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        tg_bot._orchestrator = orch
+        msg = _make_message(text="/model opus")
+        key = SessionKey(chat_id=1)
+        lock = tg_bot.sequential.get_lock(key.lock_key)
+
+        with patch(
+            "ductor_bot.messenger.telegram.sender.discover_external_sessions",
+            new_callable=AsyncMock,
+            return_value=[],
+        ):
+            async with lock:
+                result = await tg_bot._on_quick_command(1, msg)
+
+        assert result is True
+        mock_cmd.assert_not_called()
+        bot_instance.send_message.assert_awaited_once()
+        assert "Chat busy" in bot_instance.send_message.call_args.kwargs["text"]
+
+    @patch("ductor_bot.messenger.telegram.app.handle_command", new_callable=AsyncMock)
+    async def test_on_quick_command_reports_busy_from_registry(self, mock_cmd: AsyncMock) -> None:
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        orch.is_chat_busy.return_value = True
+        tg_bot._orchestrator = orch
+        msg = _make_message(text="/terminal")
+
+        result = await tg_bot._on_quick_command(1, msg)
+
+        assert result is True
+        mock_cmd.assert_not_called()
+        bot_instance.send_message.assert_awaited_once()
+        assert "Chat busy" in bot_instance.send_message.call_args.kwargs["text"]
+
+    async def test_on_quick_new_locks_target_topic_argument(self) -> None:
+        from ductor_bot.session.key import SessionKey
+
+        tg_bot, bot_instance = _make_tg_bot()
+        tg_bot._orchestrator = _make_orchestrator()
+        tg_bot._topic_names.set(1, 22, "Beta")
+        msg = _make_message(text="/new @Beta", topic_thread_id=11)
+        target_key = SessionKey(chat_id=1, topic_id=22)
+        lock = tg_bot.sequential.get_lock(target_key.lock_key)
+
+        with patch.object(tg_bot, "_on_new", new_callable=AsyncMock) as mock_new:
+            async with lock:
+                result = await tg_bot._on_quick_command(1, msg)
+
+        assert result is True
+        mock_new.assert_not_awaited()
+        bot_instance.send_message.assert_awaited_once()
+        assert "Chat busy" in bot_instance.send_message.call_args.kwargs["text"]
+
+    async def test_on_quick_new_reports_busy_instead_of_queueing(self) -> None:
+        from ductor_bot.session.key import SessionKey
+
+        tg_bot, bot_instance = _make_tg_bot()
+        orch = _make_orchestrator()
+        tg_bot._orchestrator = orch
+        msg = _make_message(text="/new")
+        key = SessionKey(chat_id=1)
+        lock = tg_bot.sequential.get_lock(key.lock_key)
+
+        with patch.object(tg_bot, "_on_new", new_callable=AsyncMock) as mock_new:
+            async with lock:
+                result = await tg_bot._on_quick_command(1, msg)
+
+        assert result is True
+        mock_new.assert_not_awaited()
+        bot_instance.send_message.assert_awaited_once()
+        assert "Chat busy" in bot_instance.send_message.call_args.kwargs["text"]
 
     async def test_on_quick_command_returns_false_without_orchestrator(self) -> None:
         tg_bot, _ = _make_tg_bot()
@@ -1193,16 +2191,13 @@ class TestWatchRestartMarker:
 
 class TestSyncCommands:
     async def test_sets_commands_when_different(self) -> None:
-        from ductor_bot.messenger.telegram.app import _BOT_COMMANDS
-
         tg_bot, bot_instance = _make_tg_bot()
         bot_instance.get_my_commands = AsyncMock(return_value=[])
         bot_instance.set_my_commands = AsyncMock()
-        bot_instance.delete_my_commands = AsyncMock()
 
         await tg_bot._sync_commands()
 
-        bot_instance.set_my_commands.assert_called_once_with(_BOT_COMMANDS)
+        assert bot_instance.set_my_commands.await_count == 4
 
     async def test_skips_when_commands_match(self) -> None:
         from ductor_bot.messenger.telegram.app import _BOT_COMMANDS
@@ -1211,14 +2206,13 @@ class TestSyncCommands:
         desired = list(_BOT_COMMANDS)
         bot_instance.get_my_commands = AsyncMock(return_value=desired)
         bot_instance.set_my_commands = AsyncMock()
-        bot_instance.delete_my_commands = AsyncMock()
 
         await tg_bot._sync_commands()
 
         bot_instance.set_my_commands.assert_not_called()
 
-    async def test_clears_legacy_scoped_commands(self) -> None:
-        """Old scoped commands (private/group) are deleted on sync."""
+    async def test_syncs_scoped_commands_when_legacy_differs(self) -> None:
+        """Private/group scopes are updated when they differ from desired."""
         from aiogram.types import BotCommand
 
         from ductor_bot.messenger.telegram.app import _BOT_COMMANDS
@@ -1233,12 +2227,10 @@ class TestSyncCommands:
 
         bot_instance.get_my_commands = AsyncMock(side_effect=_get_my_commands)
         bot_instance.set_my_commands = AsyncMock()
-        bot_instance.delete_my_commands = AsyncMock()
 
         await tg_bot._sync_commands()
 
-        assert bot_instance.delete_my_commands.call_count == 2
-        bot_instance.set_my_commands.assert_not_called()
+        assert bot_instance.set_my_commands.await_count == 3
 
     async def test_updates_when_order_changes(self) -> None:
         """Reordering commands triggers an update (not just content diff)."""
@@ -1248,11 +2240,75 @@ class TestSyncCommands:
         reversed_cmds = list(reversed(_BOT_COMMANDS))
         bot_instance.get_my_commands = AsyncMock(return_value=reversed_cmds)
         bot_instance.set_my_commands = AsyncMock()
-        bot_instance.delete_my_commands = AsyncMock()
 
         await tg_bot._sync_commands()
 
-        bot_instance.set_my_commands.assert_called_once_with(_BOT_COMMANDS)
+        assert bot_instance.set_my_commands.await_count == 4
+
+    async def test_updates_chat_specific_legacy_commands(self) -> None:
+        from aiogram.types import BotCommand
+
+        from ductor_bot.messenger.telegram.app import _BOT_COMMANDS
+
+        cfg = _make_config(user_ids=[100], group_ids=[-200])
+        tg_bot, bot_instance = _make_tg_bot(cfg)
+        legacy = [BotCommand(command="opencode_start", description="legacy")]
+
+        async def _get_my_commands(**kwargs: object) -> list[BotCommand]:
+            scope = kwargs.get("scope")
+            if scope is None:
+                return list(_BOT_COMMANDS)
+            return legacy
+
+        bot_instance.get_my_commands = AsyncMock(side_effect=_get_my_commands)
+        bot_instance.set_my_commands = AsyncMock()
+
+        await tg_bot._sync_commands()
+
+        assert bot_instance.set_my_commands.await_count == 4
+
+
+# ---------------------------------------------------------------------------
+# /session help
+# ---------------------------------------------------------------------------
+
+
+class TestSessionHelp:
+    def test_session_help_is_concise_and_actionable(self) -> None:
+        tg_bot, _ = _make_tg_bot()
+        tg_bot._orchestrator = _make_orchestrator()
+
+        text = tg_bot._build_session_help()
+
+        assert "/session <prompt>" in text
+        assert "/active" in text
+        assert "/attach" in text
+        assert "write tests for auth" in text
+        assert "Use `/repo` first" in text
+
+    def test_session_help_shows_current_repo(self) -> None:
+        tg_bot, _ = _make_tg_bot()
+
+        text = tg_bot._build_session_help(repo_name="formazione", repo_path="C:/FORMAZIONE_APP")
+
+        assert "Current repository: **formazione**" in text
+        assert "C:/FORMAZIONE_APP" in text
+
+
+class TestOnSession:
+    @patch("ductor_bot.messenger.telegram.app.send_rich", new_callable=AsyncMock)
+    async def test_session_without_repo_is_blocked(self, mock_send: AsyncMock) -> None:
+        tg_bot, _ = _make_tg_bot()
+        orch = _make_orchestrator()
+        orch._sessions.get_active = AsyncMock(return_value=None)
+        tg_bot._orchestrator = orch
+        msg = _make_message(text="/session write tests")
+
+        await tg_bot._on_session(msg)
+
+        sent_text = mock_send.call_args[0][2]
+        assert "Use `/repo` first" in sent_text
+        assert isinstance(mock_send.call_args.args[3].reply_keyboard, ReplyKeyboardMarkup)
 
 
 # ---------------------------------------------------------------------------
@@ -1312,14 +2368,19 @@ class TestForumTopicPropagation:
 
         msg = _make_message(topic_thread_id=88)
 
-        with patch(
-            "ductor_bot.messenger.telegram.app.run_streaming_message", new_callable=AsyncMock
-        ) as mock_run:
+        from ductor_bot.session.key import SessionKey
+
+        key = SessionKey(chat_id=1, topic_id=88)
+        with (
+            patch("ductor_bot.messenger.telegram.app.run_streaming_message", new_callable=AsyncMock) as mock_run,
+            patch.object(tg_bot, "_push_contextual_reply_keyboard", new_callable=AsyncMock) as mock_refresh,
+        ):
             mock_run.return_value = "Fallback"
-            await tg_bot._handle_streaming(msg, 1, "test", thread_id=88)
+            await tg_bot._handle_streaming(msg, key, "test", thread_id=88)
 
         dispatch = mock_run.call_args.args[0]
         assert dispatch.thread_id == 88
+        mock_refresh.assert_awaited_once_with(key, thread_id=88)
 
     async def test_callback_query_passes_thread_id(self) -> None:
         config = _make_config(streaming_enabled=False)
@@ -1327,7 +2388,7 @@ class TestForumTopicPropagation:
         orch = _make_orchestrator(handle_message_text="Reply")
         tg_bot._orchestrator = orch
 
-        cb = _make_callback_query(data="Approve", topic_thread_id=77)
+        cb = _make_callback_query(data="ans:Approve", topic_thread_id=77)
 
         with patch(
             "ductor_bot.messenger.telegram.app.run_non_streaming_message", new_callable=AsyncMock

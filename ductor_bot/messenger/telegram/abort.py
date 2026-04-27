@@ -1,42 +1,15 @@
 """Abort trigger detection for the Telegram bot.
 
-Recognises the ``/stop`` command and bare-word abort triggers in
-English and German.
+Mobile users can send short natural prompts, so destructive controls are
+recognized only as explicit commands/buttons, not bare words.
 """
 
 from __future__ import annotations
 
-ABORT_WORDS: frozenset[str] = frozenset(
-    {
-        # English
-        "stop",
-        "abort",
-        "cancel",
-        "halt",
-        "hold",
-        "wait",
-        "quit",
-        "exit",
-        # Note: "esc" and "interrupt" are handled by is_interrupt_message()
-        # German
-        "stopp",
-        "warte",
-        "abbruch",
-        "abbrechen",
-        "aufhören",
-    }
-)
+ABORT_WORDS: frozenset[str] = frozenset()
 
 
-ABORT_ALL_PHRASES: frozenset[str] = frozenset(
-    {
-        "stop all",
-        "stopp alle",
-        "alles stoppen",
-        "cancel all",
-        "abort all",
-    }
-)
+ABORT_ALL_PHRASES: frozenset[str] = frozenset()
 
 
 def is_abort_trigger(text: str) -> bool:
@@ -52,22 +25,29 @@ def is_abort_all_trigger(text: str) -> bool:
     return text.strip().lower() in ABORT_ALL_PHRASES
 
 
-def is_abort_message(text: str) -> bool:
-    """Return *True* if *text* is a ``/stop`` command or a bare-word abort."""
-    stripped = text.strip()
-    command = stripped.lower().split(None, 1)[0] if stripped else ""
-    if command == "/stop" or command.startswith("/stop@"):
+def _is_addressed_command(command: str, expected: str, bot_username: str | None) -> bool:
+    if command == expected:
         return True
-    return is_abort_trigger(stripped)
+    prefix = f"{expected}@"
+    if not command.startswith(prefix):
+        return False
+    if not bot_username:
+        return False
+    return command[len(prefix) :].lower() == bot_username.lower()
 
 
-def is_abort_all_message(text: str) -> bool:
-    """Return *True* if *text* is a ``/stop_all`` command or "stop all" phrase."""
+def is_abort_message(text: str, bot_username: str | None = None) -> bool:
+    """Return *True* if *text* is an explicit ``/stop`` command."""
     stripped = text.strip()
     command = stripped.lower().split(None, 1)[0] if stripped else ""
-    if command == "/stop_all" or command.startswith("/stop_all@"):
-        return True
-    return is_abort_all_trigger(stripped)
+    return _is_addressed_command(command, "/stop", bot_username)
+
+
+def is_abort_all_message(text: str, bot_username: str | None = None) -> bool:
+    """Return *True* if *text* is an explicit ``/stop_all`` command."""
+    stripped = text.strip()
+    command = stripped.lower().split(None, 1)[0] if stripped else ""
+    return _is_addressed_command(command, "/stop_all", bot_username)
 
 
 # -- Interrupt detection (soft SIGINT, not kill) ------------------------------

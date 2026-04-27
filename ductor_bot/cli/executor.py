@@ -21,7 +21,7 @@ from ductor_bot.cli.base import (
 from ductor_bot.cli.stream_events import ResultEvent, StreamEvent
 from ductor_bot.cli.timeout_controller import TimeoutController
 from ductor_bot.cli.types import CLIResponse
-from ductor_bot.infra.platform import CREATION_FLAGS as _CREATION_FLAGS
+from ductor_bot.infra.platform import process_creation_flags
 from ductor_bot.infra.process_tree import force_kill_process_tree
 
 logger = logging.getLogger(__name__)
@@ -85,6 +85,8 @@ class SubprocessSpec:
     prompt: str
     timeout_seconds: float | None = None
     timeout_controller: TimeoutController | None = None
+    resume_session: str | None = None
+    visible: bool = False
 
 
 @dataclass(slots=True)
@@ -149,7 +151,7 @@ async def run_streaming_subprocess(
         cwd=spec.use_cwd,
         env=subprocess_env,
         limit=4 * 1024 * 1024,
-        creationflags=_CREATION_FLAGS,
+        creationflags=process_creation_flags(),
     )
     if process.stdout is None or process.stderr is None:
         msg = "Subprocess created without stdout/stderr pipes"
@@ -159,7 +161,17 @@ async def run_streaming_subprocess(
 
     reg = config.process_registry
     tracked = (
-        reg.register(config.chat_id, process, config.process_label, topic_id=config.topic_id)
+        reg.register(
+            config.chat_id,
+            process,
+            config.process_label,
+            topic_id=config.topic_id,
+            provider=config.provider,
+            model=config.model or "",
+            cwd=spec.use_cwd,
+            resume_session=spec.resume_session,
+            visible=spec.visible,
+        )
         if reg
         else None
     )
@@ -292,13 +304,23 @@ async def run_oneshot_subprocess(
         stderr=asyncio.subprocess.PIPE,
         cwd=spec.use_cwd,
         env=oneshot_env,
-        creationflags=_CREATION_FLAGS,
+        creationflags=process_creation_flags(),
     )
     logger.info("%s subprocess starting pid=%s", provider_label, process.pid)
 
     reg = config.process_registry
     tracked = (
-        reg.register(config.chat_id, process, config.process_label, topic_id=config.topic_id)
+        reg.register(
+            config.chat_id,
+            process,
+            config.process_label,
+            topic_id=config.topic_id,
+            provider=config.provider,
+            model=config.model or "",
+            cwd=spec.use_cwd,
+            resume_session=spec.resume_session,
+            visible=spec.visible,
+        )
         if reg
         else None
     )

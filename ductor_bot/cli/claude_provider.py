@@ -82,9 +82,9 @@ class ClaudeCodeCLI(BaseCLI):
         if cfg.cli_parameters:
             cmd.extend(cfg.cli_parameters)
 
-        # On Windows, .CMD wrappers mangle arguments with special characters.
-        # The prompt is passed via stdin instead (see send / send_streaming).
-        if not _IS_WINDOWS:
+        # Visible-terminal mode on Windows needs the prompt as a real argument,
+        # otherwise the child process waits on stdin inside the new console.
+        if not _IS_WINDOWS or cfg.visible_terminal:
             cmd.append("--")
             cmd.append(prompt)
         return cmd
@@ -103,7 +103,14 @@ class ClaudeCodeCLI(BaseCLI):
         _log_cmd(exec_cmd)
         return await run_oneshot_subprocess(
             config=self._config,
-            spec=SubprocessSpec(exec_cmd, use_cwd, prompt, timeout_seconds, timeout_controller),
+            spec=SubprocessSpec(
+                exec_cmd,
+                use_cwd,
+                prompt,
+                timeout_seconds,
+                timeout_controller,
+                resume_session,
+            ),
             parse_output=_parse_response,
             provider_label="CLI",
         )
@@ -140,7 +147,14 @@ class ClaudeCodeCLI(BaseCLI):
 
         async for event in run_streaming_subprocess(
             config=self._config,
-            spec=SubprocessSpec(exec_cmd, use_cwd, prompt, timeout_seconds, timeout_controller),
+            spec=SubprocessSpec(
+                exec_cmd,
+                use_cwd,
+                prompt,
+                timeout_seconds,
+                timeout_controller,
+                resume_session,
+            ),
             line_handler=_claude_line_handler,
             provider_label="CLI",
         ):

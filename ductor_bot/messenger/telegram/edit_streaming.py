@@ -26,7 +26,7 @@ from ductor_bot.text.response_format import normalize_tool_name
 
 if TYPE_CHECKING:
     from aiogram import Bot
-    from aiogram.types import Message
+    from aiogram.types import Message, ReplyKeyboardMarkup
 
     from ductor_bot.config import StreamingConfig
 
@@ -105,18 +105,20 @@ class EditStreamEditor:
     edit errors the editor degrades to append mode.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         bot: Bot,
         chat_id: int,
         *,
         reply_to: Message | None = None,
         cfg: StreamingConfig | None = None,
+        reply_keyboard: ReplyKeyboardMarkup | None = None,
         thread_id: int | None = None,
     ) -> None:
         self._bot = bot
         self._chat_id = chat_id
         self._reply_to = reply_to
+        self._reply_keyboard = reply_keyboard
         self._interval = cfg.edit_interval_seconds if cfg else 2.0
         self._max_failures = cfg.max_edit_failures if cfg else 3
         self._thread_id = thread_id
@@ -298,7 +300,10 @@ class EditStreamEditor:
             return
         try:
             if self._s.messages_sent == 0 and self._reply_to is not None:
-                msg = await self._reply_to.answer(display, parse_mode=ParseMode.HTML)
+                msg = await self._reply_to.answer(
+                    display,
+                    parse_mode=ParseMode.HTML,
+                )
             else:
                 msg = await self._bot.send_message(
                     chat_id=self._chat_id,
@@ -401,6 +406,7 @@ class EditStreamEditor:
                     chat_id=self._chat_id,
                     text=display,
                     parse_mode=ParseMode.HTML,
+                    reply_markup=(self._reply_keyboard if self._s.messages_sent == 0 else None),
                     message_thread_id=self._thread_id,
                 )
             except TelegramBadRequest:
@@ -408,6 +414,7 @@ class EditStreamEditor:
                     chat_id=self._chat_id,
                     text=display,
                     parse_mode=None,
+                    reply_markup=(self._reply_keyboard if self._s.messages_sent == 0 else None),
                     message_thread_id=self._thread_id,
                 )
             self._s.messages_sent += 1

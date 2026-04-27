@@ -73,6 +73,7 @@ class BackgroundObserver:
             submitted_at=time.monotonic(),
             session_name=sub.session_name,
             resume_session_id=sub.resume_session_id,
+            working_dir_override=sub.working_dir_override,
         )
         atask = asyncio.create_task(self._run(bg_task, exec_config))
         bg_task.asyncio_task = atask
@@ -198,6 +199,7 @@ class BackgroundObserver:
                 prompt=bg_task.prompt,
                 model_override=bg_task.model or None,
                 provider_override=bg_task.provider or None,
+                working_dir_override=bg_task.working_dir_override or None,
                 chat_id=bg_task.chat_id,
                 process_label=process_label,
                 resume_session=bg_task.resume_session_id or None,

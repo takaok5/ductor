@@ -14,6 +14,7 @@ from ductor_bot.orchestrator.injection import (
     _get_or_create_interagent_session,
     _interagent_chat_id,
 )
+from ductor_bot.session.key import SessionKey
 from ductor_bot.workspace.paths import DuctorPaths
 
 
@@ -114,6 +115,14 @@ class TestGetOrCreateInteragentSession:
         assert is_new is False
         assert notice == ""
 
+    async def test_new_session_inherits_active_repository(self, orch_ia: Orchestrator) -> None:
+        await orch_ia._sessions.set_repo(SessionKey(chat_id=12345), "ductor", "C:/temp/ductor")
+
+        ns, _, _ = _get_or_create_interagent_session(orch_ia, "main")
+
+        assert ns.repo_name == "ductor"
+        assert ns.repo_path == "C:/temp/ductor"
+
 
 class TestHandleInteragentMessage:
     """Test handle_interagent_message."""
@@ -177,6 +186,14 @@ class TestHandleInteragentMessage:
         call_args = orch_ia._cli_service.execute.call_args
         request = call_args[0][0]
         assert request.process_label == "interagent:main"
+
+    async def test_request_uses_named_session_repository(self, orch_ia: Orchestrator) -> None:
+        await orch_ia._sessions.set_repo(SessionKey(chat_id=12345), "ductor", "C:/temp/ductor")
+
+        await orch_ia.handle_interagent_message("main", "Test")
+
+        request = orch_ia._cli_service.execute.call_args.args[0]
+        assert request.working_dir_override == "C:/temp/ductor"
 
     async def test_error_returns_error_text(self, orch_ia: Orchestrator) -> None:
         orch_ia._cli_service.execute = AsyncMock(side_effect=RuntimeError("crash"))
