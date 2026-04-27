@@ -116,6 +116,9 @@ class MemoryFlusher:
             prompt=self._config.flush_prompt,
             chat_id=key.chat_id,
             topic_id=key.topic_id,
+            provider_override=session.provider,
+            model_override=session.model,
+            working_dir_override=session.repo_path,
             resume_session=session_id,
             process_label="memory_flush",
         )
@@ -144,6 +147,9 @@ class MemoryFlusher:
             prompt=prompt,
             chat_id=key.chat_id,
             topic_id=key.topic_id,
+            provider_override=session.provider,
+            model_override=session.model,
+            working_dir_override=session.repo_path,
             resume_session=session_id,
             process_label="memory_compact",
         )

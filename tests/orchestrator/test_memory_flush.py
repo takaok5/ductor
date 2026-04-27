@@ -77,6 +77,32 @@ async def test_memory_flusher_fires_silent_turn_after_boundary(tmp_path: Path) -
     assert request.process_label == "memory_flush"
 
 
+async def test_memory_flusher_preserves_session_runtime_context(tmp_path: Path) -> None:
+    """Silent cleanup turns must keep the selected repo instead of falling back to defaults."""
+    flusher, cli = _make_flusher(
+        tmp_path,
+        mainmemory_lines=80,
+        compact_cfg=MemoryCompactionConfig(trigger_lines=70, target_lines=40),
+    )
+    key = SessionKey(chat_id=101)
+    session = _session_with_id("sess-abc")
+    session.provider = "codex"
+    session.model = "gpt-5.5"
+    session.provider_sessions["codex"] = ProviderSessionData(session_id="sess-abc")
+    session.repo_name = "formazione"
+    session.repo_path = "C:/FORMAZIONE_APP"
+
+    flusher.mark_boundary(key)
+    await flusher.maybe_flush(key, session)
+
+    assert cli.execute.await_count == 2
+    for call in cli.execute.await_args_list:
+        request = call.args[0]
+        assert request.provider_override == "codex"
+        assert request.model_override == "gpt-5.5"
+        assert request.working_dir_override == "C:/FORMAZIONE_APP"
+
+
 async def test_memory_flusher_dedup_within_window(tmp_path: Path) -> None:
     """Two boundaries within dedup_seconds cause only one flush."""
     flusher, cli = _make_flusher(
