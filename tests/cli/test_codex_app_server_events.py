@@ -50,6 +50,111 @@ def test_mcp_progress_maps_to_tool_use() -> None:
     assert events[0].tool_name == "glob"
 
 
+def test_command_execution_start_includes_command_summary() -> None:
+    events = parse_codex_app_notification(
+        {
+            "method": "item/started",
+            "params": {
+                "item": {
+                    "type": "commandExecution",
+                    "command": "git status --short",
+                }
+            },
+        }
+    )
+
+    assert len(events) == 1
+    assert isinstance(events[0], ToolUseEvent)
+    assert events[0].tool_name == "Shell: git status --short"
+
+
+def test_command_execution_start_reads_nested_event_item_command() -> None:
+    events = parse_codex_app_notification(
+        {
+            "method": "item/started",
+            "params": {
+                "event": {
+                    "item": {
+                        "type": "command_execution",
+                        "rawCommand": "pnpm --filter @tms/frontend typecheck",
+                    }
+                }
+            },
+        }
+    )
+
+    assert len(events) == 1
+    assert isinstance(events[0], ToolUseEvent)
+    assert events[0].tool_name == "Shell: pnpm --filter @tms/frontend typecheck"
+
+
+def test_exec_command_begin_includes_command_summary() -> None:
+    events = parse_codex_app_notification(
+        {
+            "method": "codex/event/exec_command_begin",
+            "params": {"cmd": "git diff --check"},
+        }
+    )
+
+    assert len(events) == 1
+    assert isinstance(events[0], ToolUseEvent)
+    assert events[0].tool_name == "Shell: git diff --check"
+
+
+def test_command_execution_output_delta_does_not_emit_repeated_tool_use() -> None:
+    events = parse_codex_app_notification(
+        {
+            "method": "item/commandExecution/outputDelta",
+            "params": {
+                "delta": "line 1\n",
+                "item": {
+                    "type": "commandExecution",
+                    "command": "git status --short",
+                },
+            },
+        }
+    )
+
+    assert events == []
+
+
+def test_collab_agent_tool_call_maps_to_worker() -> None:
+    events = parse_codex_app_notification(
+        {
+            "method": "item/started",
+            "params": {
+                "item": {
+                    "type": "collabAgentToolCall",
+                    "agentName": "code-reviewer",
+                }
+            },
+        }
+    )
+
+    assert len(events) == 1
+    assert isinstance(events[0], ToolUseEvent)
+    assert events[0].tool_name == "Worker: code-reviewer"
+
+
+def test_task_tool_call_maps_to_worker() -> None:
+    events = parse_codex_app_notification(
+        {
+            "method": "item/started",
+            "params": {
+                "item": {
+                    "type": "toolCall",
+                    "name": "Task",
+                    "subagent_type": "explore",
+                }
+            },
+        }
+    )
+
+    assert len(events) == 1
+    assert isinstance(events[0], ToolUseEvent)
+    assert events[0].tool_name == "Worker: explore"
+
+
 def test_turn_completed_maps_to_result() -> None:
     events = parse_codex_app_notification(
         {"method": "turn/completed", "params": {"threadId": "th-2", "turn": {"status": "completed"}}}

@@ -64,6 +64,17 @@ def test_make_cli_with_provider_override(tmp_path: Path) -> None:
     assert call_args.provider == "codex"
 
 
+def test_make_cli_provider_override_uses_matching_default_model(tmp_path: Path) -> None:
+    svc = _make_service(tmp_path, default_model="gpt-5.5", provider="codex")
+    with patch("ductor_bot.cli.service.create_cli") as mock_create:
+        mock_create.return_value = MagicMock()
+        svc._make_cli(AgentRequest(prompt="test", provider_override="codex", chat_id=1))
+
+    call_args = mock_create.call_args[0][0]
+    assert call_args.provider == "codex"
+    assert call_args.model == "gpt-5.5"
+
+
 def test_make_cli_does_not_auto_fallback_provider(tmp_path: Path) -> None:
     """Native model/provider mapping should be preserved even if unavailable."""
     svc = _make_service(tmp_path, available_providers=frozenset({"codex"}))
@@ -103,6 +114,22 @@ def test_make_cli_passes_process_label(tmp_path: Path) -> None:
     call_args = mock_create.call_args[0][0]
     assert call_args.chat_id == 42
     assert call_args.process_label == "worker"
+
+
+def test_make_cli_passes_provider_process_scope_id(tmp_path: Path) -> None:
+    svc = _make_service(tmp_path)
+    with patch("ductor_bot.cli.service.create_cli") as mock_create:
+        mock_create.return_value = MagicMock()
+        svc._make_cli(
+            AgentRequest(
+                prompt="test",
+                chat_id=42,
+                provider_process_scope_id="tg-42-root-repo-no-session-abc123",
+            )
+        )
+
+    call_args = mock_create.call_args[0][0]
+    assert call_args.provider_process_scope_id == "tg-42-root-repo-no-session-abc123"
 
 
 def test_make_cli_passes_gemini_api_key(tmp_path: Path) -> None:

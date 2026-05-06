@@ -43,6 +43,13 @@ class CodexAppServerManager:
         self._server: CodexAppServerProcess | None = None
         self._lock = asyncio.Lock()
 
+    async def current(self) -> CodexAppServerProcess | None:
+        async with self._lock:
+            server = self._server
+            if server is not None and await _server_available(server):
+                return server
+            return None
+
     async def ensure(self) -> CodexAppServerProcess:
         async with self._lock:
             server = self._server
@@ -130,10 +137,29 @@ async def _stop_owned_server(server: CodexAppServerProcess | None) -> None:
 
 
 _SHARED_MANAGER = CodexAppServerManager()
+_SCOPED_MANAGERS: dict[str, CodexAppServerManager] = {}
 
 
 def get_shared_codex_app_server_manager() -> CodexAppServerManager:
     return _SHARED_MANAGER
+
+
+def get_scoped_codex_app_server_manager(scope_id: str) -> CodexAppServerManager:
+    """Return the Codex app-server manager for a stable process scope."""
+    if not scope_id:
+        return _SHARED_MANAGER
+    manager = _SCOPED_MANAGERS.get(scope_id)
+    if manager is None:
+        manager = CodexAppServerManager()
+        _SCOPED_MANAGERS[scope_id] = manager
+    return manager
+
+
+async def stop_all_codex_app_server_managers() -> None:
+    """Stop the shared manager and every scoped app-server manager."""
+    managers = [_SHARED_MANAGER, *_SCOPED_MANAGERS.values()]
+    _SCOPED_MANAGERS.clear()
+    await asyncio.gather(*(manager.stop() for manager in managers), return_exceptions=True)
 
 
 class CodexAppServerClient:
@@ -180,10 +206,11 @@ class CodexAppServerClient:
     async def thread_start(self, config: CodexAppServerConfig) -> dict[str, Any]:
         params: dict[str, Any] = {
             "cwd": config.cwd,
-            "model": config.model,
             "approvalPolicy": config.approval_policy,
             "sessionStartSource": "startup",
         }
+        if config.model:
+            params["model"] = config.model
         if config.sandbox is not None:
             params["sandbox"] = config.sandbox
         return await self.request("thread/start", params)
@@ -192,9 +219,10 @@ class CodexAppServerClient:
         params: dict[str, Any] = {
             "threadId": thread_id,
             "cwd": config.cwd,
-            "model": config.model,
             "approvalPolicy": config.approval_policy,
         }
+        if config.model:
+            params["model"] = config.model
         if config.sandbox is not None:
             params["sandbox"] = config.sandbox
         return await self.request("thread/resume", params)
@@ -214,6 +242,7 @@ class CodexAppServerClient:
         model: str | None = None,
         approval_policy: str | None = None,
         effort: str | None = None,
+        collaboration_mode: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "threadId": thread_id,
@@ -221,16 +250,30 @@ class CodexAppServerClient:
         }
         if cwd is not None:
             params["cwd"] = cwd
-        if model is not None:
+        if model:
             params["model"] = model
         if approval_policy is not None:
             params["approvalPolicy"] = approval_policy
         if effort is not None and effort != "default":
             params["effort"] = effort
+        if collaboration_mode is not None:
+            params["collaborationMode"] = {
+                "mode": collaboration_mode,
+                "settings": {
+                    "model": model or "",
+                    "reasoning_effort": None if effort in {None, "default"} else effort,
+                    "developer_instructions": None,
+                },
+            }
         return await self.request("turn/start", params)
 
     async def turn_interrupt(self, *, thread_id: str, turn_id: str) -> dict[str, Any]:
         return await self.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
+
+    async def respond(self, request_id: int | str, result: dict[str, Any]) -> None:
+        if self._ws is None:
+            raise RuntimeError("Codex app-server client is not connected")
+        await self._ws.send_json({"jsonrpc": "2.0", "id": request_id, "result": result})
 
     async def request(
         self,
@@ -271,13 +314,14 @@ class CodexAppServerClient:
                 if message.type != WSMsgType.TEXT:
                     raise RuntimeError(f"Unexpected websocket message type: {message.type}")
                 payload = json.loads(message.data)
+                if "method" in payload:
+                    await self._notifications.put(payload)
+                    continue
                 if "id" in payload and payload.get("id") == request_id:
                     if "error" in payload:
                         raise RuntimeError(json.dumps(payload["error"]))
                     result = payload.get("result", {})
                     return result if isinstance(result, dict) else {"result": result}
-                if "method" in payload:
-                    await self._notifications.put(payload)
 
         return await asyncio.wait_for(_wait_response(), timeout=request_timeout)
 
@@ -331,6 +375,9 @@ class CodexAppServerClient:
                     fut.set_exception(self._closed_exc)
 
     async def _handle_payload(self, payload: dict[str, Any]) -> None:
+        if "method" in payload:
+            await self._notifications.put(payload)
+            return
         if "id" in payload:
             request_id = payload.get("id")
             if not isinstance(request_id, int):

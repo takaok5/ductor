@@ -152,6 +152,8 @@ def _extract_fallback_text(data: dict[str, Any], parts: list[str]) -> None:
 
 _CODEX_ITEM_TOOL_MAP: dict[str, str] = {
     "command_execution": "Bash",
+    "collab_agent_tool_call": "Worker",
+    "collab_tool_call": "Worker",
     "file_change": "Edit",
     "web_search": "WebSearch",
     "todo_list": "TodoWrite",

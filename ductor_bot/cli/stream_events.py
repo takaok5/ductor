@@ -80,6 +80,37 @@ class CompactBoundaryEvent(StreamEvent):
     pre_tokens: int = 0
 
 
+class UserInputOption(BaseModel):
+    """Selectable option in a provider user-input request."""
+
+    label: str
+    description: str = ""
+
+
+class UserInputQuestion(BaseModel):
+    """One question from a provider user-input request."""
+
+    id: str
+    header: str = ""
+    question: str
+    is_other: bool = False
+    is_secret: bool = False
+    options: list[UserInputOption] = Field(default_factory=list)
+
+
+class UserInputRequestEvent(StreamEvent):
+    """Provider is blocked waiting for an explicit user answer."""
+
+    token: str
+    request_id: int | str
+    thread_id: str
+    turn_id: str
+    item_id: str
+    chat_id: int
+    topic_id: int | None = None
+    questions: list[UserInputQuestion] = Field(default_factory=list)
+
+
 def parse_stream_line(line: str) -> list[StreamEvent]:
     """Parse a single NDJSON line into normalized stream events."""
     stripped = line.strip()

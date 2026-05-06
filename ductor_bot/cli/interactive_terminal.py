@@ -118,21 +118,8 @@ async def _terminal_launcher_args(
     *,
     resolved_cwd: str,
 ) -> list[str]:
-    title = f"ductor {config.provider} {session_id[:8]}"
     cmd_script = await _cmd_resume_script(config, session_id, resolved_cwd=resolved_cwd)
-    cmd_args = ["cmd.exe", "/d", "/k", cmd_script]
-    wt = which("wt") or which("wt.exe")
-    if wt:
-        return [
-            wt,
-            "new-tab",
-            "--title",
-            title,
-            "--startingDirectory",
-            resolved_cwd,
-            *cmd_args,
-        ]
-    return cmd_args
+    return ["cmd.exe", "/d", "/k", cmd_script]
 
 
 async def _launch_terminal(config: CLIConfig, session_id: str) -> InteractiveTerminal:

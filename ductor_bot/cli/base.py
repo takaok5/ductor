@@ -92,11 +92,13 @@ class CLIConfig:
     images: list[str] = field(default_factory=list)
     instructions: str | None = None
     reasoning_effort: str = "medium"
+    codex_collaboration_mode: str | None = None
     # Process tracking (shared across providers):
     process_registry: ProcessRegistry | None = None
     chat_id: int = 0
     topic_id: int | None = None
     process_label: str = "main"
+    provider_process_scope_id: str = ""
     # Gemini-specific auth fallback:
     gemini_api_key: str | None = None
     # Extra CLI parameters (provider-specific):

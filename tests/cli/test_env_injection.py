@@ -53,6 +53,23 @@ def test_subprocess_env_works_without_env_file(tmp_path: Path) -> None:
     assert "DUCTOR_AGENT_NAME" in env
 
 
+def test_subprocess_env_keeps_ductor_home_when_working_dir_is_attached_repo(
+    tmp_path: Path,
+) -> None:
+    ductor_home = tmp_path / ".ductor"
+    repo = tmp_path / "project"
+    ductor_home.mkdir()
+    repo.mkdir()
+
+    config = CLIConfig(ductor_home=str(ductor_home), working_dir=str(repo))
+    clear_cache()
+    env = _build_subprocess_env(config)
+
+    assert env is not None
+    assert env["DUCTOR_HOME"] == str(ductor_home)
+    assert env["DUCTOR_SHARED_MEMORY_PATH"] == str(ductor_home / "SHAREDMEMORY.md")
+
+
 def test_docker_wrap_injects_secrets(tmp_path: Path) -> None:
     """Docker wrap should include .env secrets as -e flags."""
     workspace = tmp_path / "workspace"

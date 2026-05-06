@@ -60,6 +60,8 @@ class AgentRequest:
     continue_session: bool = False
     timeout_seconds: float | None = None
     timeout_controller: TimeoutController | None = None
+    codex_collaboration_mode: str | None = None
+    provider_process_scope_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)

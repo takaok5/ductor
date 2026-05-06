@@ -23,6 +23,7 @@ from ductor_bot.cli.stream_events import (
     SystemStatusEvent,
     ThinkingEvent,
     ToolUseEvent,
+    UserInputRequestEvent,
 )
 from ductor_bot.cli.types import AgentRequest, AgentResponse, CLIResponse
 
@@ -37,19 +38,21 @@ logger = logging.getLogger(__name__)
 class _StreamCallbacks:
     """Dispatch stream events to the appropriate callbacks."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         on_text: Callable[[str], Awaitable[None]] | None,
         on_tool: Callable[[str], Awaitable[None]] | None,
         on_status: Callable[[str | None], Awaitable[None]] | None,
         on_reasoning: Callable[[str], Awaitable[None]] | None = None,
         on_compact_boundary: Callable[[], Awaitable[None]] | None = None,
+        on_user_input_request: Callable[[UserInputRequestEvent], Awaitable[None]] | None = None,
     ) -> None:
         self._on_text = on_text
         self._on_tool = on_tool
         self._on_status = on_status
         self._on_reasoning = on_reasoning
         self._on_compact_boundary = on_compact_boundary
+        self._on_user_input_request = on_user_input_request
         self.init_session_id: str | None = None
 
     async def dispatch(self, event: StreamEvent) -> tuple[str, ResultEvent | None]:  # noqa: C901
@@ -72,6 +75,9 @@ class _StreamCallbacks:
             await self._on_status(event.status)
         elif isinstance(event, CompactBoundaryEvent):
             await self._handle_compact_boundary(event)
+        elif isinstance(event, UserInputRequestEvent):
+            if self._on_user_input_request is not None:
+                await self._on_user_input_request(event)
         elif isinstance(event, ResultEvent):
             return "", event
         return "", None
@@ -161,7 +167,7 @@ class CLIService:
     def _resolve_model(self, request: AgentRequest) -> str:
         """Resolve the effective model for logging and metadata."""
         if request.provider_override:
-            return request.model_override or f"<{request.provider_override} default>"
+            return self._model_for_provider_override(request) or f"<{request.provider_override} default>"
         return request.model_override or self._config.default_model
 
     async def execute(self, request: AgentRequest) -> AgentResponse:
@@ -195,6 +201,7 @@ class CLIService:
         on_system_status: Callable[[str | None], Awaitable[None]] | None = None,
         on_reasoning_delta: Callable[[str], Awaitable[None]] | None = None,
         on_compact_boundary: Callable[[], Awaitable[None]] | None = None,
+        on_user_input_request: Callable[[UserInputRequestEvent], Awaitable[None]] | None = None,
     ) -> AgentResponse:
         """Execute a streaming CLI call with automatic fallback to non-streaming."""
         cli = self._make_cli(request)
@@ -214,6 +221,7 @@ class CLIService:
             on_system_status,
             on_reasoning_delta,
             on_compact_boundary,
+            on_user_input_request,
         )
 
         try:
@@ -326,9 +334,17 @@ class CLIService:
     def resolve_provider(self, request: AgentRequest) -> tuple[str, str]:
         """Return ``(provider, model)`` that would be used for *request*."""
         if request.provider_override:
-            return request.provider_override, request.model_override or ""
+            return request.provider_override, self._model_for_provider_override(request) or ""
         model = request.model_override or self._config.default_model
         return self._models.provider_for(model), model
+
+    def _model_for_provider_override(self, request: AgentRequest) -> str | None:
+        if request.model_override:
+            return request.model_override
+        default_model = self._config.default_model
+        if default_model and self._models.provider_for(default_model) == request.provider_override:
+            return default_model
+        return None
 
     def _make_cli(self, request: AgentRequest) -> BaseCLI:
         """Create a BaseCLI instance for the given request."""
@@ -354,11 +370,13 @@ class CLIService:
                 chat_id=request.chat_id,
                 topic_id=request.topic_id,
                 process_label=request.process_label,
+                provider_process_scope_id=request.provider_process_scope_id,
                 cli_parameters=self._config.cli_parameters_for_provider(provider),
                 agent_name=self._config.agent_name,
                 interagent_port=self._config.interagent_port,
                 transcribe_command=self._config.transcribe_command,
                 video_transcribe_command=self._config.video_transcribe_command,
+                codex_collaboration_mode=request.codex_collaboration_mode,
             )
         )
 

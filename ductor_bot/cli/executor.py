@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 from ductor_bot.cli.base import (
     _IS_WINDOWS,
@@ -27,6 +29,15 @@ from ductor_bot.infra.process_tree import force_kill_process_tree
 logger = logging.getLogger(__name__)
 
 
+def _resolve_ductor_home(config: CLIConfig) -> Path:
+    """Return the agent home even when the CLI cwd is an attached repo."""
+    configured = Path(config.ductor_home).expanduser()
+    if str(configured) not in {"", "."}:
+        return configured
+    working_dir = Path(config.working_dir)
+    return working_dir.parent if working_dir.name == "workspace" else working_dir
+
+
 def _build_subprocess_env(config: CLIConfig) -> dict[str, str] | None:
     """Build environment dict with agent identification vars.
 
@@ -35,16 +46,12 @@ def _build_subprocess_env(config: CLIConfig) -> dict[str, str] | None:
     agent identification variables.  User secrets from ``~/.ductor/.env`` are
     merged in without overriding existing variables.
     """
-    import os
-    from pathlib import Path
-
     from ductor_bot.infra.env_secrets import load_env_secrets
 
     env = os.environ.copy()
 
     # Merge user secrets (low priority — never override existing vars).
-    working_dir = Path(config.working_dir)
-    ductor_home = working_dir.parent if working_dir.name == "workspace" else working_dir
+    ductor_home = _resolve_ductor_home(config)
     env_file = ductor_home / ".env"
     for key, value in load_env_secrets(env_file).items():
         if key not in env:
@@ -62,8 +69,7 @@ def _build_subprocess_env(config: CLIConfig) -> dict[str, str] | None:
         env["DUCTOR_TRANSCRIBE_COMMAND"] = config.transcribe_command
     if config.video_transcribe_command:
         env["DUCTOR_VIDEO_TRANSCRIBE_COMMAND"] = config.video_transcribe_command
-    working_dir = Path(config.working_dir)
-    ductor_home = working_dir.parent if working_dir.name == "workspace" else working_dir
+    ductor_home = _resolve_ductor_home(config)
     env["DUCTOR_HOME"] = str(ductor_home)
     # Shared knowledge is always at the main agent's home level.
     # For main: ductor_home itself. For sub-agents: ../../ from agents/<name>/.
