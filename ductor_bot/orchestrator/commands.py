@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -12,6 +13,7 @@ from ductor_bot.i18n import t
 from ductor_bot.infra.version import check_pypi, get_current_version
 from ductor_bot.orchestrator.context_indicators import get_git_branch
 from ductor_bot.orchestrator.registry import OrchestratorResult
+from ductor_bot.orchestrator.response_profiles import response_profile_label
 from ductor_bot.orchestrator.selectors.activity_selector import activity_selector_start
 from ductor_bot.orchestrator.selectors.attach_selector import (
     attach_active_process,
@@ -20,6 +22,7 @@ from ductor_bot.orchestrator.selectors.attach_selector import (
     attach_named_session,
     attach_selector_start,
 )
+from ductor_bot.orchestrator.selectors.automation_selector import automation_selector_start
 from ductor_bot.orchestrator.selectors.control_panel import control_panel_start
 from ductor_bot.orchestrator.selectors.cron_selector import cron_selector_start
 from ductor_bot.orchestrator.selectors.external_sessions import (
@@ -30,7 +33,15 @@ from ductor_bot.orchestrator.selectors.files_selector import files_selector_star
 from ductor_bot.orchestrator.selectors.git_changes import get_changed_files
 from ductor_bot.orchestrator.selectors.model_selector import model_selector_start, switch_model
 from ductor_bot.orchestrator.selectors.models import Button, ButtonGrid
-from ductor_bot.orchestrator.selectors.repo_selector import repo_selector_start, select_or_add_repo
+from ductor_bot.orchestrator.selectors.repo_selector import (
+    RepoSwitchBlockedError,
+    repo_selector_start,
+    select_or_add_repo,
+)
+from ductor_bot.orchestrator.selectors.response_profile_selector import (
+    response_profile_selector_start,
+    set_response_profile,
+)
 from ductor_bot.orchestrator.selectors.session_selector import session_selector_start
 from ductor_bot.orchestrator.selectors.task_selector import task_selector_start
 from ductor_bot.text.response_format import SEP, fmt, new_session_text
@@ -39,6 +50,7 @@ from ductor_bot.workspace.loader import read_mainmemory
 if TYPE_CHECKING:
     from ductor_bot.orchestrator.core import Orchestrator
     from ductor_bot.session.key import SessionKey
+    from ductor_bot.session.manager import SessionData
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +99,20 @@ async def cmd_control(orch: Orchestrator, key: SessionKey, _text: str) -> Orches
     return OrchestratorResult(text=resp.text, buttons=resp.buttons)
 
 
+async def cmd_automation(orch: Orchestrator, key: SessionKey, _text: str) -> OrchestratorResult:
+    """Handle /automation."""
+    logger.info("Automation requested")
+    session = await orch._sessions.get_active(key)
+    resp = automation_selector_start(
+        webhooks_enabled=orch.config.webhooks.enabled,
+        heartbeat_enabled=orch.config.heartbeat.enabled,
+        auto_continue_enabled=bool(
+            session is not None and getattr(session, "auto_continue_enabled", False) is True
+        ),
+    )
+    return OrchestratorResult(text=resp.text, buttons=resp.buttons)
+
+
 async def cmd_files(orch: Orchestrator, key: SessionKey, _text: str) -> OrchestratorResult:
     """Handle /files."""
     logger.info("Files requested")
@@ -120,6 +146,17 @@ async def cmd_model(orch: Orchestrator, key: SessionKey, text: str) -> Orchestra
     return OrchestratorResult(text=result_text)
 
 
+async def cmd_response(orch: Orchestrator, key: SessionKey, text: str) -> OrchestratorResult:
+    """Handle /response [profile]."""
+    logger.info("Response profile requested")
+    parts = text.split(None, 1)
+    if len(parts) < 2:
+        resp = await response_profile_selector_start(orch, key)
+        return OrchestratorResult(text=resp.text, buttons=resp.buttons)
+    resp = await set_response_profile(orch, key, parts[1].strip())
+    return OrchestratorResult(text=resp.text, buttons=resp.buttons)
+
+
 async def cmd_repo(orch: Orchestrator, key: SessionKey, text: str) -> OrchestratorResult:
     """Handle /repo [name]."""
     logger.info("Repo requested")
@@ -139,6 +176,8 @@ async def cmd_repo(orch: Orchestrator, key: SessionKey, text: str) -> Orchestrat
         )
     try:
         selected_name, selected_path, added = await select_or_add_repo(orch, key, repo_name)
+    except RepoSwitchBlockedError as exc:
+        return OrchestratorResult(text=exc.response.text, buttons=exc.response.buttons)
     except ValueError as exc:
         return OrchestratorResult(text=str(exc))
     branch = await get_git_branch(selected_path)
@@ -284,6 +323,106 @@ async def cmd_terminal(orch: Orchestrator, key: SessionKey, _text: str) -> Orche
             f"PID: `{terminal.process.pid}`",
         )
     )
+
+
+async def cmd_lunel(orch: Orchestrator, key: SessionKey, _text: str) -> OrchestratorResult:
+    """Handle /lunel: show how to sync Lunel with the active Codex session."""
+    logger.info("Lunel link requested")
+    session = await orch._sessions.get_active(key)
+    return OrchestratorResult(text=await _build_lunel_link(orch, session))
+
+
+async def _build_lunel_link(orch: Orchestrator, session: SessionData | None) -> str:
+    if session is None or session.provider != "codex" or not session.session_id:
+        return fmt(
+            "Link Lunel",
+            SEP,
+            "No active Codex session to link.",
+            "Send a Codex prompt from Telegram first, then run `/lunel` again.",
+        )
+
+    repo_path = session.repo_path or "."
+    model = session.model or orch.config.model
+    session_id = session.session_id
+    tool_path = orch.paths.ductor_home / "workspace" / "tools" / "user_tools" / "lunel_link.ps1"
+    status_command = _build_lunel_lifecycle_command(
+        tool_path=tool_path,
+        action="status",
+        repo_path=str(repo_path),
+        session_id=session_id,
+        ductor_home=orch.paths.ductor_home,
+    )
+    reconnect_command = _build_lunel_lifecycle_command(
+        tool_path=tool_path,
+        action="reconnect",
+        repo_path=str(repo_path),
+        session_id=session_id,
+        ductor_home=orch.paths.ductor_home,
+    )
+    stop_command = _build_lunel_lifecycle_command(
+        tool_path=tool_path,
+        action="stop",
+        repo_path=str(repo_path),
+        session_id=session_id,
+        ductor_home=orch.paths.ductor_home,
+    )
+
+    auto_continue_line = (
+        "Auto continua: attiva. Lunel e Telegram condividono la stessa sessione; evita invii simultanei."
+        if session.auto_continue_enabled
+        else "Auto continua: spenta."
+    )
+    return fmt(
+        "Link Lunel",
+        SEP,
+        "Doppio controllo sync: ogni sessione Codex salvata/attachata da Ductor diventa la sessione AI controllabile in Lunel.",
+        "Telegram e Lunel puntano alla stessa conversation/history Codex. Il comando sotto e solo diagnostico/lifecycle.",
+        "Default: riusa la sessione mobile salvata, non genera QR nuovo, e forza i tab AI Lunel sul backend Codex syncato da Ductor.",
+        f"Repository: `{repo_path}`",
+        f"Codex session: `{session_id}`",
+        f"Model: `{model}`",
+        f"Tool: `{tool_path}`",
+        auto_continue_line,
+        SEP,
+        "Diagnostica status:\n```powershell\n" + status_command + "\n```",
+        "Reconnect bridge se il telefono perde il tunnel:\n```powershell\n" + reconnect_command + "\n```",
+        "Stop bridge:\n```powershell\n" + stop_command + "\n```",
+        SEP,
+        "Sul telefono: apri i tab AI. La sessione Ductor/Codex attachata deve essere gia selezionabile e controllabile.",
+        "Se il tunnel Lunel non e aperto, apri Past Sessions e seleziona il session code mostrato da `status`.",
+        "Usa `-New` solo per creare un nuovo QR. Usa `-NoDoubleControl` solo per disattivare il doppio controllo.",
+    )
+
+
+def _build_lunel_lifecycle_command(
+    *,
+    tool_path: Path,
+    action: str,
+    repo_path: str,
+    session_id: str,
+    ductor_home: Path,
+) -> str:
+    args = [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(tool_path),
+        action,
+        "-DuctorHome",
+        str(ductor_home),
+    ]
+    if action in {"start", "reconnect"}:
+        args += [
+            "-RootDir",
+            repo_path,
+            "-SessionId",
+            session_id,
+            "-ExtraPorts",
+            "3000,15173",
+        ]
+    return subprocess.list2cmdline(args)
 
 
 async def cmd_detach(orch: Orchestrator, key: SessionKey, _text: str) -> OrchestratorResult:
@@ -563,6 +702,8 @@ async def _build_status(orch: Orchestrator, key: SessionKey) -> str:  # noqa: C9
             f"{t('status.messages_line', count=session.message_count)}\n"
             f"{t('status.tokens_line', tokens=f'{session.total_tokens:,}')}\n"
             f"{t('status.cost_line', cost=f'{session.total_cost_usd:.4f}')}\n"
+            f"Response profile: {response_profile_label(session.response_profile)}\n"
+            f"Auto continua: {'attiva' if session.auto_continue_enabled is True else 'spenta'}\n"
             f"{_model_line(session.model)}"
         )
     else:

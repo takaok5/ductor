@@ -18,6 +18,7 @@ def test_expected_commands_present() -> None:
         "repo",
         "active",
         "terminal",
+        "lunel",
         "attach",
         "new",
         "status",

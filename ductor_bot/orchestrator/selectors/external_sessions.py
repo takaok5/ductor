@@ -82,13 +82,19 @@ async def find_external_session(
     )
 
 
-async def adopt_codex_remote_backend(suggestion: ExternalSessionSuggestion | None) -> None:
-    """Point the shared Codex app-server client at a visible remote terminal backend."""
+async def adopt_codex_remote_backend(
+    suggestion: ExternalSessionSuggestion | None,
+    *,
+    provider_process_scope_id: str = "",
+) -> None:
+    """Point the scoped Codex app-server client at a visible remote terminal backend."""
     if suggestion is None or suggestion.provider != "codex" or not suggestion.remote_url:
         return
-    from ductor_bot.cli.codex_app_server import get_shared_codex_app_server_manager
+    from ductor_bot.cli.codex_app_server import get_scoped_codex_app_server_manager
 
-    await get_shared_codex_app_server_manager().adopt_external(suggestion.remote_url)
+    await get_scoped_codex_app_server_manager(provider_process_scope_id).adopt_external(
+        suggestion.remote_url
+    )
 
 
 def read_codex_session_preview(session_id: str) -> CodexSessionPreview | None:

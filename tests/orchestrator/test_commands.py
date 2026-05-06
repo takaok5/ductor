@@ -13,15 +13,18 @@ from ductor_bot.orchestrator.commands import (
     cmd_cron,
     cmd_detach,
     cmd_diagnose,
+    cmd_lunel,
     cmd_memory,
     cmd_model,
     cmd_repo,
+    cmd_response,
     cmd_sessions,
     cmd_status,
     cmd_terminal,
 )
 from ductor_bot.orchestrator.core import Orchestrator
 from ductor_bot.session.key import SessionKey
+from ductor_bot.tasks.models import TaskEntry
 
 # -- cmd_model (wizard + direct switch) --
 
@@ -75,6 +78,23 @@ async def test_model_provider_change_persists_to_config(orch: Orchestrator) -> N
     saved = json.loads(orch.paths.config_path.read_text(encoding="utf-8"))
     assert saved["model"] == "o3"
     assert saved["provider"] == "codex"
+
+
+async def test_response_command_opens_profile_selector(orch: Orchestrator) -> None:
+    result = await cmd_response(orch, SessionKey(chat_id=1), "/response")
+
+    assert "Response profiles" in result.text
+    assert "Current: `Default`" in result.text
+    assert result.buttons is not None
+
+
+async def test_response_command_sets_profile_on_session(orch: Orchestrator) -> None:
+    result = await cmd_response(orch, SessionKey(chat_id=1), "/response technical")
+
+    session = await orch._sessions.get_active(SessionKey(chat_id=1))
+    assert session is not None
+    assert session.response_profile == "technical"
+    assert "Technical" in result.text
 
 
 async def test_model_same_provider_does_not_show_reset(orch: Orchestrator) -> None:
@@ -174,6 +194,105 @@ async def test_repo_path_adds_repo_to_config_and_selects_it(orch: Orchestrator) 
     assert session.repo_name == "formedil-presenze"
     saved = json.loads(orch.paths.config_path.read_text(encoding="utf-8"))
     assert any(repo["path"] == str(repo_dir) for repo in saved["repos"])
+
+
+async def test_repo_switch_blocked_when_auto_continue_enabled_keeps_current_repo(
+    orch: Orchestrator,
+) -> None:
+    current_dir = orch.paths.ductor_home / "workspace" / "current"
+    next_dir = orch.paths.ductor_home / "workspace" / "next"
+    current_dir.mkdir(parents=True)
+    next_dir.mkdir(parents=True)
+    orch._config.repos = [
+        RepoConfig(name="current", path=str(current_dir)),
+        RepoConfig(name="next", path=str(next_dir)),
+    ]
+    key = SessionKey(chat_id=1)
+    session = await orch._sessions.set_repo(key, "current", str(current_dir))
+    session.auto_continue_enabled = True
+    await orch._sessions.update_session(session)
+
+    result = await cmd_repo(orch, key, "/repo next")
+
+    assert "Repository switch blocked" in result.text
+    assert "Auto continua" in result.text
+    assert "new session/topic" in result.text
+    current = await orch._sessions.get_active(key)
+    assert current is not None
+    assert current.repo_name == "current"
+    assert current.repo_path == str(current_dir)
+
+
+async def test_repo_switch_blocked_when_active_task_matches_scope(orch: Orchestrator) -> None:
+    current_dir = orch.paths.ductor_home / "workspace" / "current"
+    next_dir = orch.paths.ductor_home / "workspace" / "next"
+    current_dir.mkdir(parents=True)
+    next_dir.mkdir(parents=True)
+    orch._config.repos = [
+        RepoConfig(name="current", path=str(current_dir)),
+        RepoConfig(name="next", path=str(next_dir)),
+    ]
+    key = SessionKey(chat_id=1, topic_id=22)
+    session = await orch._sessions.set_repo(key, "current", str(current_dir))
+    task = TaskEntry(
+        task_id="task-1",
+        chat_id=1,
+        parent_agent="main",
+        name="Task",
+        prompt_preview="run",
+        provider="codex",
+        model="gpt-5.5",
+        status="running",
+        thread_id=22,
+        scope_id=session.scope_id,
+    )
+    hub = MagicMock()
+    hub.active_tasks.return_value = [task]
+    object.__setattr__(orch, "_task_hub", hub)
+
+    result = await cmd_repo(orch, key, "/repo next")
+
+    assert "Repository switch blocked" in result.text
+    assert "background task" in result.text
+    current = await orch._sessions.get_active(key)
+    assert current is not None
+    assert current.repo_name == "current"
+
+
+async def test_repo_path_blocked_does_not_append_repo_to_config(orch: Orchestrator) -> None:
+    current_dir = orch.paths.ductor_home / "workspace" / "current"
+    next_dir = orch.paths.ductor_home / "workspace" / "new-repo"
+    current_dir.mkdir(parents=True)
+    next_dir.mkdir(parents=True)
+    orch._config.repos = [RepoConfig(name="current", path=str(current_dir))]
+    key = SessionKey(chat_id=1)
+    session = await orch._sessions.set_repo(key, "current", str(current_dir))
+    session.auto_continue_enabled = True
+    await orch._sessions.update_session(session)
+
+    result = await cmd_repo(orch, key, f"/repo {next_dir}")
+
+    assert "Repository switch blocked" in result.text
+    assert all(repo.path != str(next_dir) for repo in orch._config.repos)
+    saved = json.loads(orch.paths.config_path.read_text(encoding="utf-8"))
+    assert all(repo["path"] != str(next_dir) for repo in saved.get("repos", []))
+
+
+async def test_repo_switch_same_repo_allowed_even_when_guard_conditions_exist(
+    orch: Orchestrator,
+) -> None:
+    repo_dir = orch.paths.ductor_home / "workspace" / "current"
+    repo_dir.mkdir(parents=True)
+    orch._config.repos = [RepoConfig(name="current", path=str(repo_dir))]
+    key = SessionKey(chat_id=1)
+    session = await orch._sessions.set_repo(key, "current", str(repo_dir))
+    session.auto_continue_enabled = True
+    await orch._sessions.update_session(session)
+
+    result = await cmd_repo(orch, key, "/repo current")
+
+    assert "Repository switched" in result.text
+    assert "blocked" not in result.text.lower()
 
 
 async def test_status_shows_selected_repository(orch: Orchestrator) -> None:
@@ -904,6 +1023,48 @@ async def test_terminal_app_server_ignores_non_remote_external_session(
 
     ensure_terminal.assert_awaited_once()
     assert "Terminal ready" in result.text
+
+
+# -- cmd_lunel --
+
+
+async def test_lunel_link_requires_active_codex_session(orch: Orchestrator) -> None:
+    result = await cmd_lunel(orch, SessionKey(chat_id=1), "/lunel")
+
+    assert "Link Lunel" in result.text
+    assert "No active Codex session" in result.text
+
+
+async def test_lunel_link_outputs_lifecycle_command_for_active_codex_session(
+    orch: Orchestrator,
+) -> None:
+    key = SessionKey(chat_id=1)
+    orch._config.execution.codex_backend = "app-server"
+    await orch._sessions.attach_session(
+        key,
+        provider="codex",
+        model="gpt-5.5",
+        session_id="019de43d-8772-7843-b13d-cf469cdf2be0",
+        repo_name="formazione",
+        repo_path="C:/FORMAZIONE_APP",
+        label="manual:codex",
+        pid=None,
+        visible=False,
+    )
+    result = await cmd_lunel(orch, key, "/lunel")
+
+    assert "Link Lunel" in result.text
+    assert "Doppio controllo sync" in result.text
+    assert "lunel_link.ps1" in result.text
+    assert "status" in result.text
+    assert "reconnect" in result.text
+    assert "stop" in result.text
+    assert "C:/FORMAZIONE_APP" in result.text
+    assert "019de43d-8772-7843-b13d-cf469cdf2be0" in result.text
+    assert "-SessionId" in result.text
+    assert "Auto continua: spenta." in result.text
+    assert "codex resume" not in result.text
+    assert "--remote" not in result.text
 
 
 # -- cmd_memory --

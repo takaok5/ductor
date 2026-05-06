@@ -54,6 +54,8 @@ async def test_start_lists_jobs_with_keyboard(orch: Orchestrator) -> None:
     assert "Daily Report" in resp.text
     assert "0 9 * * *" in resp.text
     assert resp.buttons is not None
+    assert resp.buttons.rows[-1][0].callback_data == "crn:cao:0"
+    assert resp.buttons.rows[-1][1].callback_data == "crn:caf:0"
 
 
 async def test_toggle_job_updates_enabled_flag(orch: Orchestrator) -> None:
@@ -96,3 +98,16 @@ async def test_bulk_enable_disable(orch: Orchestrator) -> None:
 
     await handle_cron_callback(orch, "crn:ao:0")
     assert all(j.enabled for j in orch._cron_manager.list_jobs())
+
+
+async def test_bulk_enable_disable_requires_confirmation(orch: Orchestrator) -> None:
+    _add_job(orch, job_id="job-1", title="Job One", enabled=True)
+    _add_job(orch, job_id="job-2", title="Job Two", enabled=False)
+
+    resp = await handle_cron_callback(orch, "crn:caf:0")
+
+    assert "Confirm disable all scheduled tasks" in resp.text
+    assert any(j.enabled for j in orch._cron_manager.list_jobs())
+    assert resp.buttons is not None
+    assert resp.buttons.rows[0][0].callback_data == "crn:af:0"
+    assert resp.buttons.rows[1][0].callback_data == "crn:r:0"

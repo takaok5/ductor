@@ -85,10 +85,6 @@ class WebhookServer:
         hook_id: str,
     ) -> tuple[dict[str, Any], bytes] | web.Response:
         """Parse and validate the request body. Returns (payload, raw_body) or error."""
-        if not self._rate_limiter.check():
-            logger.warning("Webhook rejected: rate limited hook=%s", hook_id)
-            return web.json_response({"error": "rate_limited"}, status=429)
-
         if request.content_type != "application/json":
             logger.warning("Webhook rejected: bad content-type hook=%s", hook_id)
             return web.json_response({"error": "content_type_must_be_json"}, status=415)
@@ -151,6 +147,14 @@ class WebhookServer:
         hook_result = self._resolve_hook(request, hook_id, raw_body)
         if isinstance(hook_result, web.Response):
             return hook_result
+
+        if len(self._background_tasks) >= self._config.max_in_flight:
+            logger.warning("Webhook rejected: too many in-flight dispatches hook=%s", hook_id)
+            return web.json_response({"error": "too_many_in_flight"}, status=429)
+
+        if not self._rate_limiter.check():
+            logger.warning("Webhook rejected: rate limited hook=%s", hook_id)
+            return web.json_response({"error": "rate_limited"}, status=429)
 
         logger.debug("Webhook validation passed hook=%s", hook_id)
 

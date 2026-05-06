@@ -32,6 +32,37 @@ def _make_turn(
     )
 
 
+def _make_named_session(
+    *,
+    name: str = "boldowl",
+    chat_id: int = 100,
+    provider: str = "claude",
+    model: str = "opus",
+    repo_name: str = "",
+    repo_path: str = "",
+    session_id: str = "sess-ns-1",
+    prompt_preview: str = "build the feature",
+    status: str = "idle",
+    created_at: float = 1000.0,
+    message_count: int = 0,
+):
+    from ductor_bot.session.named import NamedSession
+
+    return NamedSession(
+        name=name,
+        chat_id=chat_id,
+        provider=provider,
+        model=model,
+        repo_name=repo_name,
+        repo_path=repo_path,
+        session_id=session_id,
+        prompt_preview=prompt_preview,
+        status=status,
+        created_at=created_at,
+        message_count=message_count,
+    )
+
+
 class TestRecoveryPlannerForeground:
     def test_finds_foreground_interrupt(self, tmp_path: Path) -> None:
         tracker = InflightTracker(tmp_path / "inflight.json")
@@ -71,17 +102,8 @@ class TestRecoveryPlannerForeground:
 class TestRecoveryPlannerNamedSessions:
     def test_finds_recovered_named_session(self, tmp_path: Path) -> None:
         """Named sessions with status 'idle' and non-empty prompt_preview are candidates."""
-        from ductor_bot.session.named import NamedSession
-
-        ns = NamedSession(
-            name="boldowl",
-            chat_id=100,
-            provider="claude",
-            model="opus",
-            session_id="sess-ns-1",
+        ns = _make_named_session(
             prompt_preview="build the feature",
-            status="idle",
-            created_at=1000.0,
             message_count=1,
         )
         tracker = InflightTracker(tmp_path / "inflight.json")
@@ -97,34 +119,20 @@ class TestRecoveryPlannerNamedSessions:
         assert ns_actions[0].session_id == "sess-ns-1"
 
     def test_skips_inter_agent_sessions(self, tmp_path: Path) -> None:
-        from ductor_bot.session.named import NamedSession
-
-        ns = NamedSession(
+        ns = _make_named_session(
             name="ia-research",
-            chat_id=100,
-            provider="claude",
-            model="opus",
             session_id="sess-ia-1",
             prompt_preview="research task",
-            status="idle",
-            created_at=1000.0,
         )
         tracker = InflightTracker(tmp_path / "inflight.json")
         planner = RecoveryPlanner(inflight=tracker, named_sessions=[ns], max_age_seconds=9999)
         assert planner.plan() == []
 
     def test_skips_ended_sessions(self, tmp_path: Path) -> None:
-        from ductor_bot.session.named import NamedSession
-
-        ns = NamedSession(
-            name="boldowl",
-            chat_id=100,
-            provider="claude",
-            model="opus",
+        ns = _make_named_session(
             session_id="",
             prompt_preview="done task",
             status="ended",
-            created_at=1000.0,
         )
         tracker = InflightTracker(tmp_path / "inflight.json")
         planner = RecoveryPlanner(inflight=tracker, named_sessions=[ns], max_age_seconds=9999)
@@ -132,17 +140,10 @@ class TestRecoveryPlannerNamedSessions:
 
     def test_skips_running_sessions(self, tmp_path: Path) -> None:
         """Running sessions should not be recovered (they're still active)."""
-        from ductor_bot.session.named import NamedSession
-
-        ns = NamedSession(
-            name="boldowl",
-            chat_id=100,
-            provider="claude",
-            model="opus",
+        ns = _make_named_session(
             session_id="sess-1",
             prompt_preview="active task",
             status="running",
-            created_at=1000.0,
         )
         tracker = InflightTracker(tmp_path / "inflight.json")
         planner = RecoveryPlanner(inflight=tracker, named_sessions=[ns], max_age_seconds=9999)
@@ -150,17 +151,9 @@ class TestRecoveryPlannerNamedSessions:
 
     def test_skips_sessions_without_session_id(self, tmp_path: Path) -> None:
         """Sessions that never got a CLI session_id can't be resumed."""
-        from ductor_bot.session.named import NamedSession
-
-        ns = NamedSession(
-            name="boldowl",
-            chat_id=100,
-            provider="claude",
-            model="opus",
+        ns = _make_named_session(
             session_id="",
             prompt_preview="never started",
-            status="idle",
-            created_at=1000.0,
         )
         tracker = InflightTracker(tmp_path / "inflight.json")
         planner = RecoveryPlanner(inflight=tracker, named_sessions=[ns], max_age_seconds=9999)
@@ -169,19 +162,14 @@ class TestRecoveryPlannerNamedSessions:
 
 class TestRecoveryPlannerMixed:
     def test_foreground_and_named_combined(self, tmp_path: Path) -> None:
-        from ductor_bot.session.named import NamedSession
-
         tracker = InflightTracker(tmp_path / "inflight.json")
         tracker.begin(_make_turn(chat_id=100, prompt_preview="fg task"))
-        ns = NamedSession(
-            name="boldowl",
+        ns = _make_named_session(
             chat_id=200,
             provider="codex",
             model="gpt-4",
             session_id="sess-ns-1",
             prompt_preview="bg task",
-            status="idle",
-            created_at=1000.0,
             message_count=1,
         )
         planner = RecoveryPlanner(

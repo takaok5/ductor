@@ -16,6 +16,7 @@ from ductor_bot.cli.base import CLIConfig
 from ductor_bot.cli.interactive_terminal import InteractiveTerminal, ensure_interactive_terminal
 from ductor_bot.cli.process_registry import ProcessRegistry, TrackedProcess
 from ductor_bot.cli.service import CLIService, CLIServiceConfig
+from ductor_bot.cli.stream_events import UserInputRequestEvent
 from ductor_bot.config import AgentConfig
 from ductor_bot.cron.manager import CronManager
 from ductor_bot.errors import (
@@ -28,21 +29,25 @@ from ductor_bot.errors import (
 )
 from ductor_bot.infra.docker import DockerManager
 from ductor_bot.infra.inflight import InflightTracker
+from ductor_bot.infra.scope_limiter import ForegroundScopeLimiter
 from ductor_bot.orchestrator.activity_log import ActivityLog
 from ductor_bot.orchestrator.commands import (
     cmd_active,
     cmd_activity,
     cmd_attach,
+    cmd_automation,
     cmd_control,
     cmd_cron,
     cmd_detach,
     cmd_diagnose,
     cmd_files,
+    cmd_lunel,
     cmd_memory,
     cmd_model,
     cmd_repo,
     cmd_repos,
     cmd_reset,
+    cmd_response,
     cmd_sessions,
     cmd_status,
     cmd_tasks,
@@ -92,6 +97,7 @@ logger = logging.getLogger(__name__)
 _TextCallback = Callable[[str], Awaitable[None]]
 _SystemStatusCallback = Callable[[str | None], Awaitable[None]]
 _ReasoningCallback = Callable[[str], Awaitable[None]]
+_UserInputRequestCallback = Callable[[UserInputRequestEvent], Awaitable[None]]
 
 
 @dataclass(slots=True)
@@ -118,6 +124,7 @@ class _MessageDispatch:
     on_tool_activity: _TextCallback | None = None
     on_system_status: _SystemStatusCallback | None = None
     on_reasoning_delta: _ReasoningCallback | None = None
+    on_user_input_request: _UserInputRequestCallback | None = None
 
     def streaming_callbacks(self) -> StreamingCallbacks:
         """Bundle the streaming callbacks into a StreamingCallbacks instance."""
@@ -126,7 +133,18 @@ class _MessageDispatch:
             on_tool_activity=self.on_tool_activity,
             on_system_status=self.on_system_status,
             on_reasoning_delta=self.on_reasoning_delta,
+            on_user_input_request=self.on_user_input_request,
         )
+
+
+def _extract_codex_collaboration_mode(text: str) -> tuple[str, str | None]:
+    stripped = text.strip()
+    lower = stripped.lower()
+    if lower == "/plan":
+        return "Start in Codex plan mode and ask before executing changes.", "plan"
+    if lower.startswith("/plan "):
+        return stripped.split(None, 1)[1], "plan"
+    return text, None
 
 
 class Orchestrator:
@@ -199,6 +217,9 @@ class Orchestrator:
         )
         self._api_stop: Callable[[], Awaitable[None]] | None = None
         self._inflight_tracker = InflightTracker(paths.inflight_turns_path)
+        self._foreground_scope_limiter = ForegroundScopeLimiter(
+            config.execution.max_parallel_scopes
+        )
         self._memory_flusher: MemoryFlusher | None = (
             MemoryFlusher(
                 config.memory_flush,
@@ -333,6 +354,7 @@ class Orchestrator:
         on_tool_activity: _TextCallback | None = None,
         on_system_status: _SystemStatusCallback | None = None,
         on_reasoning_delta: _ReasoningCallback | None = None,
+        on_user_input_request: _UserInputRequestCallback | None = None,
     ) -> OrchestratorResult:
         """Main entry point with streaming support."""
         dispatch = _MessageDispatch(
@@ -344,6 +366,7 @@ class Orchestrator:
             on_tool_activity=on_tool_activity,
             on_system_status=on_system_status,
             on_reasoning_delta=on_reasoning_delta,
+            on_user_input_request=on_user_input_request,
         )
         return await self._handle_message_impl(dispatch)
 
@@ -411,6 +434,7 @@ class Orchestrator:
             )
 
         prompt_text = directives.cleaned or dispatch.text
+        prompt_text, collaboration_mode = _extract_codex_collaboration_mode(prompt_text)
 
         if dispatch.streaming:
             return await normal_streaming(
@@ -418,6 +442,7 @@ class Orchestrator:
                 dispatch.key,
                 prompt_text,
                 model_override=directives.model,
+                collaboration_mode=collaboration_mode,
                 cbs=dispatch.streaming_callbacks(),
             )
 
@@ -426,6 +451,7 @@ class Orchestrator:
             dispatch.key,
             prompt_text,
             model_override=directives.model,
+            collaboration_mode=collaboration_mode,
         )
 
     def _register_commands(self) -> None:
@@ -435,15 +461,20 @@ class Orchestrator:
         # and never reaches the orchestrator command registry.
         reg.register_async("/status", cmd_status)
         reg.register_async("/control", cmd_control)
+        reg.register_async("/automation", cmd_automation)
         reg.register_async("/files", cmd_files)
         reg.register_async("/activity", cmd_activity)
         reg.register_async("/active", cmd_active)
         reg.register_async("/model", cmd_model)
         reg.register_async("/model ", cmd_model)
+        reg.register_async("/response", cmd_response)
+        reg.register_async("/response ", cmd_response)
         reg.register_async("/attach", cmd_attach)
         reg.register_async("/attach ", cmd_attach)
         reg.register_async("/detach", cmd_detach)
         reg.register_async("/terminal", cmd_terminal)
+        reg.register_async("/lunel", cmd_lunel)
+        reg.register_async("/lunnel", cmd_lunel)
         reg.register_async("/repo", cmd_repo)
         reg.register_async("/repo ", cmd_repo)
         reg.register_async("/repos", cmd_repos)
@@ -500,12 +531,18 @@ class Orchestrator:
         logger.info("Active provider session reset provider=%s model=%s", provider, model)
         return provider
 
-    async def abort(self, chat_id: int) -> int:
-        """Kill all active CLI processes and background tasks for chat_id."""
-        killed = await self._process_registry.kill_all(chat_id)
+    async def abort(self, chat_id: int, *, topic_id: int | None = None) -> int:
+        """Kill active CLI processes and background tasks for a chat/topic scope."""
+        killed = await self._process_registry.kill_all(chat_id, topic_id=topic_id)
         if self._observers.background:
-            killed += await self._observers.background.cancel_all(chat_id)
-        self._named_sessions.end_all(chat_id)
+            killed += await self._observers.background.cancel_all(chat_id, topic_id=topic_id)
+        if topic_id is None:
+            self._named_sessions.end_all(chat_id)
+            self._inflight_tracker.complete(chat_id)
+        else:
+            session = await self._sessions.get_active(SessionKey(chat_id=chat_id, topic_id=topic_id))
+            if session is not None:
+                self._inflight_tracker.complete_scope(session.scope_id)
         return killed
 
     def interrupt(self, chat_id: int) -> int:
@@ -546,10 +583,32 @@ class Orchestrator:
         *,
         prompt: str | None = None,
         ack_token: str | None = None,
+        ignore_cooldown: bool = False,
     ) -> str | None:
         """Run a heartbeat turn in the main session. Returns alert text or None."""
         logger.debug("Heartbeat flow starting")
-        return await heartbeat_flow(self, key, prompt=prompt, ack_token=ack_token)
+        if self._lock_pool is None:
+            return await heartbeat_flow(
+                self,
+                key,
+                prompt=prompt,
+                ack_token=ack_token,
+                ignore_cooldown=ignore_cooldown,
+            )
+
+        lock = self._lock_pool.get(key.lock_key)
+        if lock.locked():
+            logger.debug("Heartbeat skipped: session lock is busy")
+            return None
+
+        async with lock:
+            return await heartbeat_flow(
+                self,
+                key,
+                prompt=prompt,
+                ack_token=ack_token,
+                ignore_cooldown=ignore_cooldown,
+            )
 
     def submit_named_session(
         self,
@@ -732,7 +791,7 @@ class Orchestrator:
         """Register an external hot-reload callback (e.g. TelegramBot auth update)."""
         self._config_hot_reload_handler = handler
 
-    def _on_config_hot_reload(self, config: AgentConfig, hot: dict[str, object]) -> None:
+    def _on_config_hot_reload(self, config: AgentConfig, hot: dict[str, object]) -> None:  # noqa: C901
         """Apply hot-reloaded config fields to dependent services."""
         if any(
             k in hot
@@ -772,6 +831,11 @@ class Orchestrator:
         if "model" in hot:
             self._providers.refresh_known_model_ids()
 
+        if "execution" in hot:
+            self._foreground_scope_limiter = ForegroundScopeLimiter(
+                config.execution.max_parallel_scopes
+            )
+
         if "language" in hot:
             from ductor_bot.i18n import init as init_i18n
 
@@ -779,11 +843,19 @@ class Orchestrator:
 
         if "heartbeat" in hot:
             hb = self._observers.heartbeat
-            if config.heartbeat.enabled and not hb.running:
+            if config.heartbeat.enabled and hb.running:
+                async def _restart_heartbeat() -> None:
+                    await hb.stop()
+                    await hb.start()
+
+                task = asyncio.create_task(_restart_heartbeat())
+                task.add_done_callback(lambda _: None)
+                logger.info("Heartbeat observer restarted via hot-reload")
+            elif config.heartbeat.enabled:
                 task = asyncio.create_task(hb.start())
                 task.add_done_callback(lambda _: None)
                 logger.info("Heartbeat observer started via hot-reload")
-            elif not config.heartbeat.enabled and hb.running:
+            elif hb.running:
                 task = asyncio.create_task(hb.stop())
                 task.add_done_callback(lambda _: None)
                 logger.info("Heartbeat observer stopped via hot-reload")
@@ -823,7 +895,7 @@ class Orchestrator:
 
         return await _handle_async_ia(self, result, chat_id=chat_id)
 
-    async def inject_prompt(
+    async def inject_prompt(  # noqa: PLR0913
         self,
         prompt: str,
         chat_id: int,
@@ -831,11 +903,24 @@ class Orchestrator:
         *,
         topic_id: int | None = None,
         transport: str = "tg",
+        scope_id: str = "",
+        repo_path: str = "",
+        repo_id: str = "",
+        provider_session_id: str = "",
     ) -> str:
         """Execute *prompt* in the active session (fulfils ``SessionInjector`` protocol)."""
         from ductor_bot.orchestrator.injection import _inject_prompt
 
         key = SessionKey(transport=transport, chat_id=chat_id, topic_id=topic_id)
+        mismatch = self._scope_mismatch_message(
+            key,
+            scope_id=scope_id,
+            repo_path=repo_path,
+            repo_id=repo_id,
+            provider_session_id=provider_session_id,
+        )
+        if mismatch:
+            return mismatch
         if self._lock_pool is not None and not self._lock_pool.is_locked(key.lock_key):
             async with self._lock_pool.get(key.lock_key):
                 return await _inject_prompt(
@@ -844,6 +929,33 @@ class Orchestrator:
         return await _inject_prompt(
             self, prompt, chat_id, label, topic_id=topic_id, transport=transport
         )
+
+    def _scope_mismatch_message(
+        self,
+        key: SessionKey,
+        *,
+        scope_id: str,
+        repo_path: str,
+        repo_id: str,
+        provider_session_id: str,
+    ) -> str:
+        if not scope_id:
+            return ""
+        active = self._sessions.peek_active(key)
+        message = ""
+        if active is None:
+            message = "Scope mismatch: no active session matches this task result scope."
+        else:
+            active.refresh_scope_metadata()
+            if active.scope_id != scope_id:
+                message = "Scope mismatch: active session does not match this task result scope."
+            elif repo_path and active.repo_path != repo_path:
+                message = "Scope mismatch: active repository does not match this task result scope."
+            elif repo_id and active.repo_id != repo_id:
+                message = "Scope mismatch: active repository id does not match this task result scope."
+            elif provider_session_id and active.session_id != provider_session_id:
+                message = "Scope mismatch: active provider session does not match this task result scope."
+        return message
 
     async def shutdown(self) -> None:
         """Cleanup on bot shutdown."""

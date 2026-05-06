@@ -50,6 +50,9 @@ async def handle_cron_callback(
             page_delta = -1
         return await _build_page(orch, page=page + page_delta)
 
+    if action in {"cao", "caf"}:
+        return _confirm_bulk_page(page=page, enabled=action == "cao")
+
     if action in {"ao", "af"}:
         enabled = action == "ao"
         changed = orch._cron_manager.set_all_enabled(enabled=enabled)
@@ -68,6 +71,26 @@ async def handle_cron_callback(
 
     logger.warning("Unknown cron selector callback: %s", data)
     return await _build_page(orch, page=0, note=t("cron.unknown_action"))
+
+
+def _confirm_bulk_page(*, page: int, enabled: bool) -> SelectorResponse:
+    action = "enable" if enabled else "disable"
+    confirm_action = "ao" if enabled else "af"
+    return SelectorResponse(
+        text=fmt(
+            t("cron.header"),
+            SEP,
+            f"**Confirm {action} all scheduled tasks?**",
+            f"This will {action} every scheduled task. No provider prompt will be sent.",
+            "Tap Back to leave schedules unchanged.",
+        ),
+        buttons=ButtonGrid(
+            rows=[
+                [Button(f"Confirm All {'ON' if enabled else 'OFF'}", f"crn:{confirm_action}:{page}")],
+                [Button("Back", f"crn:r:{page}")],
+            ]
+        ),
+    )
 
 
 async def _toggle_job(
@@ -169,8 +192,8 @@ async def _build_page(
     rows.append(nav_row)
     rows.append(
         [
-            Button(text=t("cron.btn_all_on"), callback_data=f"crn:ao:{current_page}"),
-            Button(text=t("cron.btn_all_off"), callback_data=f"crn:af:{current_page}"),
+            Button(text=t("cron.btn_all_on"), callback_data=f"crn:cao:{current_page}"),
+            Button(text=t("cron.btn_all_off"), callback_data=f"crn:caf:{current_page}"),
         ]
     )
 

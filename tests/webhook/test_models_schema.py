@@ -23,6 +23,9 @@ def test_webhook_entry_new_fields_defaults() -> None:
     assert entry.model is None
     assert entry.reasoning_effort is None
     assert entry.cli_parameters == []
+    assert entry.chat_id == 0
+    assert entry.topic_id is None
+    assert entry.transport == "tg"
 
 
 def test_webhook_entry_new_fields_with_values() -> None:
@@ -37,12 +40,18 @@ def test_webhook_entry_new_fields_with_values() -> None:
         model="gpt-5.2-codex",
         reasoning_effort="high",
         cli_parameters=["--fast", "--verbose"],
+        chat_id=123,
+        topic_id=45,
+        transport="tg",
     )
 
     assert entry.provider == "codex"
     assert entry.model == "gpt-5.2-codex"
     assert entry.reasoning_effort == "high"
     assert entry.cli_parameters == ["--fast", "--verbose"]
+    assert entry.chat_id == 123
+    assert entry.topic_id == 45
+    assert entry.transport == "tg"
 
 
 def test_webhook_entry_to_dict_includes_new_fields() -> None:
@@ -57,6 +66,8 @@ def test_webhook_entry_to_dict_includes_new_fields() -> None:
         model="gpt-5.2-codex",
         reasoning_effort="high",
         cli_parameters=["--fast"],
+        chat_id=123,
+        topic_id=45,
     )
 
     data = entry.to_dict()
@@ -65,6 +76,9 @@ def test_webhook_entry_to_dict_includes_new_fields() -> None:
     assert data["model"] == "gpt-5.2-codex"
     assert data["reasoning_effort"] == "high"
     assert data["cli_parameters"] == ["--fast"]
+    assert data["chat_id"] == 123
+    assert data["topic_id"] == 45
+    assert data["transport"] == "tg"
 
 
 def test_webhook_entry_to_dict_with_none_values() -> None:
@@ -88,6 +102,9 @@ def test_webhook_entry_to_dict_with_none_values() -> None:
     assert data["reasoning_effort"] is None
     assert "cli_parameters" in data
     assert data["cli_parameters"] == []
+    assert data["chat_id"] == 0
+    assert data["topic_id"] is None
+    assert data["transport"] == "tg"
 
 
 def test_webhook_entry_from_dict_with_new_fields() -> None:
@@ -110,6 +127,9 @@ def test_webhook_entry_from_dict_with_new_fields() -> None:
     assert entry.model == "gpt-5.2-codex"
     assert entry.reasoning_effort == "high"
     assert entry.cli_parameters == ["--fast", "--verbose"]
+    assert entry.chat_id == 0
+    assert entry.topic_id is None
+    assert entry.transport == "tg"
 
 
 def test_webhook_entry_from_dict_backward_compatibility() -> None:
@@ -130,6 +150,9 @@ def test_webhook_entry_from_dict_backward_compatibility() -> None:
     assert entry.model is None
     assert entry.reasoning_effort is None
     assert entry.cli_parameters == []
+    assert entry.chat_id == 0
+    assert entry.topic_id is None
+    assert entry.transport == "tg"
 
 
 def test_webhook_entry_round_trip_serialization() -> None:
@@ -144,6 +167,8 @@ def test_webhook_entry_round_trip_serialization() -> None:
         model="gpt-5.2-codex",
         reasoning_effort="high",
         cli_parameters=["--fast", "--verbose"],
+        chat_id=123,
+        topic_id=45,
     )
 
     # Serialize
@@ -157,6 +182,9 @@ def test_webhook_entry_round_trip_serialization() -> None:
     assert restored.model == original.model
     assert restored.reasoning_effort == original.reasoning_effort
     assert restored.cli_parameters == original.cli_parameters
+    assert restored.chat_id == original.chat_id
+    assert restored.topic_id == original.topic_id
+    assert restored.transport == original.transport
 
 
 def test_webhook_entry_json_round_trip(tmp_path: Path) -> None:

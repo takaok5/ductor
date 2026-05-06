@@ -112,6 +112,22 @@ class TestHeartbeatObserverSetup:
         await obs.stop()
         assert obs._task is None
 
+    async def test_refresh_targets_starts_new_target_loop_without_duplicates(self) -> None:
+        config = AgentConfig(
+            heartbeat=HeartbeatConfig(enabled=True, interval_minutes=30),
+            allowed_user_ids=[],
+        )
+        config.heartbeat.group_targets = [HeartbeatTarget(chat_id=100, interval_minutes=15)]
+        obs = HeartbeatObserver(config)
+        obs.set_heartbeat_handler(AsyncMock())
+        await obs.start()
+
+        first = obs._target_tasks[(100, None)]
+        obs.refresh_targets()
+
+        assert obs._target_tasks[(100, None)] is first
+        await obs.stop()
+
     async def test_no_handler_does_not_start(self) -> None:
         config = _make_config(enabled=True)
         obs = HeartbeatObserver(config)
@@ -230,6 +246,20 @@ class TestHeartbeatObserverTick:
 
         with pytest.raises(asyncio.CancelledError):
             await obs._run_for_chat(100)
+
+    async def test_run_for_chat_enforces_hourly_budget(self) -> None:
+        config = AgentConfig(
+            heartbeat=HeartbeatConfig(enabled=True, max_runs_per_hour=1),
+            allowed_user_ids=[100],
+        )
+        obs = HeartbeatObserver(config)
+        handler = AsyncMock(return_value=None)
+        obs.set_heartbeat_handler(handler)
+
+        await obs._run_for_chat(100)
+        await obs._run_for_chat(100)
+
+        handler.assert_awaited_once_with(100, None, None, None)
 
 
 # ---------------------------------------------------------------------------

@@ -69,3 +69,13 @@ def repo_indicator(repo_name: str | None, branch: str | None, *, limit: int = 28
 def model_indicator(model: str | None, *, limit: int = 18) -> str:
     """Return compact model display."""
     return compact_indicator(model, limit=limit) or "model?"
+
+
+def short_id(value: str | None, *, prefix: int = 8) -> str:
+    """Return a stable short identifier for session/scope cues."""
+    if not value:
+        return "none"
+    compact = "".join(value.strip().split())
+    if len(compact) <= prefix + 3:
+        return compact
+    return f"{compact[:prefix]}..."

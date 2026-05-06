@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
@@ -28,6 +29,7 @@ HeartbeatHandler = Callable[[int, int | None, str | None, str | None], Awaitable
 ChatValidator = Callable[[int], Awaitable[bool]]
 
 _VALIDATION_TTL = 3600
+_RUN_WINDOW_SECONDS = 3600.0
 
 
 class HeartbeatObserver(BaseObserver):
@@ -49,6 +51,7 @@ class HeartbeatObserver(BaseObserver):
         self._valid_targets: dict[int, float] = {}
         self._target_last_run: dict[tuple[int, int | None], float] = {}
         self._target_tasks: dict[tuple[int | None, int | None], asyncio.Task[None]] = {}
+        self._run_history: dict[tuple[int, int | None], deque[float]] = {}
 
     @property
     def _hb(self) -> HeartbeatConfig:
@@ -112,6 +115,9 @@ class HeartbeatObserver(BaseObserver):
             if interval == self._hb.interval_minutes and target.interval_minutes is None:
                 continue  # No custom interval → runs with global tick
             key = (target.chat_id, target.topic_id)
+            existing = self._target_tasks.get(key)
+            if existing is not None and not existing.done():
+                continue
             task = asyncio.create_task(self._target_loop(target, interval))
             task.add_done_callback(lambda _: None)
             self._target_tasks[key] = task
@@ -121,6 +127,11 @@ class HeartbeatObserver(BaseObserver):
                 target.topic_id,
                 interval,
             )
+
+    def refresh_targets(self) -> None:
+        """Start loops for newly added heartbeat targets while already running."""
+        if self.running:
+            self._start_target_loops()
 
     async def _target_loop(self, target: HeartbeatTarget, interval_minutes: int) -> None:
         """Independent loop for a single group target."""
@@ -255,11 +266,13 @@ class HeartbeatObserver(BaseObserver):
             logger.debug("Heartbeat skipped: quiet hours (%d:00 %s)", now_hour, tz.key)
             return
 
-        target_count = len(self._config.allowed_user_ids) + len(self._hb.group_targets)
+        user_count = 0 if self._hb.targets_only else len(self._config.allowed_user_ids)
+        target_count = user_count + len(self._hb.group_targets)
         logger.debug("Heartbeat tick: checking %d chat(s)", target_count)
 
-        for chat_id in self._config.allowed_user_ids:
-            await self._run_for_chat(chat_id)
+        if not self._hb.targets_only:
+            for chat_id in self._config.allowed_user_ids:
+                await self._run_for_chat(chat_id)
 
         await self._tick_group_targets()
 
@@ -314,17 +327,11 @@ class HeartbeatObserver(BaseObserver):
         """Execute a single heartbeat for one chat."""
         set_log_context(operation="hb", chat_id=chat_id)
 
-        if self._is_target_quiet(chat_id, quiet_start, quiet_end):
-            return
-
-        if self._is_chat_busy and self._is_chat_busy(chat_id):
-            logger.debug("Heartbeat skipped: chat is busy")
-            return
-
-        if self._handle_heartbeat is None:
+        if not self._should_run_for_chat(chat_id, topic_id, quiet_start, quiet_end):
             return
 
         try:
+            assert self._handle_heartbeat is not None
             alert_text = await self._handle_heartbeat(chat_id, topic_id, prompt, ack_token)
         except asyncio.CancelledError:
             raise
@@ -342,3 +349,36 @@ class HeartbeatObserver(BaseObserver):
                 raise
             except Exception:
                 logger.exception("Heartbeat result delivery error")
+
+    def _should_run_for_chat(
+        self,
+        chat_id: int,
+        topic_id: int | None,
+        quiet_start: int | None,
+        quiet_end: int | None,
+    ) -> bool:
+        """Return whether a heartbeat turn may enter the main session."""
+        if self._is_target_quiet(chat_id, quiet_start, quiet_end):
+            return False
+        if self._is_chat_busy and self._is_chat_busy(chat_id):
+            logger.debug("Heartbeat skipped: chat is busy")
+            return False
+        if self._handle_heartbeat is None:
+            return False
+        if not self._consume_run_budget(chat_id, topic_id):
+            logger.debug("Heartbeat skipped: hourly budget exceeded")
+            return False
+        return True
+
+    def _consume_run_budget(self, chat_id: int, topic_id: int | None) -> bool:
+        """Return False when this chat/topic exceeded its hourly heartbeat budget."""
+        max_runs = self._hb.max_runs_per_hour
+        now = time.monotonic()
+        key = (chat_id, topic_id)
+        runs = self._run_history.setdefault(key, deque())
+        while runs and now - runs[0] >= _RUN_WINDOW_SECONDS:
+            runs.popleft()
+        if len(runs) >= max_runs:
+            return False
+        runs.append(now)
+        return True

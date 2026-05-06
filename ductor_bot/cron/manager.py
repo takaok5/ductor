@@ -39,7 +39,7 @@ class CronJob:
     reasoning_effort: str | None = None
     cli_parameters: list[str] = field(default_factory=list)
 
-    # Quiet hours (None = use global config defaults)
+    # Quiet hours (None = no quiet-hour restriction)
     quiet_start: int | None = None
     quiet_end: int | None = None
 

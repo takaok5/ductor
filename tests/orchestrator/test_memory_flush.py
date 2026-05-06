@@ -74,6 +74,7 @@ async def test_memory_flusher_fires_silent_turn_after_boundary(tmp_path: Path) -
     assert request.prompt == MemoryFlushConfig().flush_prompt
     assert request.resume_session == "sess-abc"
     assert request.chat_id == 101
+    assert request.timeout_seconds == 60.0
     assert request.process_label == "memory_flush"
 
 
@@ -239,14 +240,13 @@ async def test_memory_flusher_falls_back_on_bad_prompt_placeholder(
 # ---------------------------------------------------------------------------
 
 
-async def test_memory_flusher_serializes_concurrent_flushes_via_lock_pool(
+async def test_memory_flusher_serializes_concurrent_flushes_via_internal_lock(
     tmp_path: Path,
 ) -> None:
     """Two concurrent ``maybe_flush`` calls on the same SessionKey serialize.
 
-    Without the lock pool, both would race and spawn parallel CLI subprocesses
-    resuming the same ``session_id``. With the pool attached, only one
-    ``cli.execute`` is in-flight at a time.
+    Only one ``cli.execute`` is in-flight at a time, without borrowing the
+    Telegram chat lock that is already held by foreground turns.
     """
     active = 0
     peak = 0
@@ -269,9 +269,6 @@ async def test_memory_flusher_serializes_concurrent_flushes_via_lock_pool(
         flush_cfg=MemoryFlushConfig(dedup_seconds=0),
     )
     cli.execute.side_effect = blocking_execute
-    lock_pool = LockPool()
-    flusher.set_lock_pool(lock_pool)
-
     key = SessionKey(chat_id=101)
     session = _session_with_id("sess-abc")
 
@@ -282,7 +279,7 @@ async def test_memory_flusher_serializes_concurrent_flushes_via_lock_pool(
 
     task_a = asyncio.create_task(one_flush())
     task_b = asyncio.create_task(one_flush())
-    # Let both tasks reach the lock acquisition.
+    # Let both tasks reach the internal maintenance lock.
     await asyncio.sleep(0.05)
     # Release and wait.
     release.set()
@@ -291,6 +288,42 @@ async def test_memory_flusher_serializes_concurrent_flushes_via_lock_pool(
     # Peak concurrency must never exceed 1 -- the lock serializes them.
     assert peak == 1
     assert cli.execute.await_count >= 1
+
+
+async def test_memory_flusher_does_not_wait_on_chat_lock(tmp_path: Path) -> None:
+    flusher, cli = _make_flusher(tmp_path, compact_cfg=MemoryCompactionConfig(enabled=False))
+    lock_pool = LockPool()
+    flusher.set_lock_pool(lock_pool)
+    key = SessionKey(chat_id=101)
+    session = _session_with_id("sess-abc")
+
+    lock = lock_pool.get(key.lock_key)
+    async with lock:
+        flusher.mark_boundary(key)
+        await asyncio.wait_for(flusher.maybe_flush(key, session), timeout=0.2)
+
+    assert cli.execute.await_count == 1
+
+
+async def test_memory_flusher_schedule_returns_before_execute(tmp_path: Path) -> None:
+    release = asyncio.Event()
+
+    async def blocking_execute(_req: object) -> AgentResponse:
+        await release.wait()
+        return AgentResponse(result="")
+
+    flusher, cli = _make_flusher(tmp_path, compact_cfg=MemoryCompactionConfig(enabled=False))
+    cli.execute.side_effect = blocking_execute
+    key = SessionKey(chat_id=101)
+    session = _session_with_id("sess-abc")
+
+    flusher.mark_boundary(key)
+    flusher.schedule(key, session)
+
+    assert cli.execute.await_count == 0
+    release.set()
+    await asyncio.sleep(0.05)
+    assert cli.execute.await_count == 1
 
 
 async def test_memory_flusher_runs_unlocked_without_lock_pool(tmp_path: Path) -> None:

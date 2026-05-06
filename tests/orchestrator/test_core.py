@@ -7,10 +7,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from ductor_bot.bus.lock_pool import LockPool
 from ductor_bot.cli.auth import AuthResult, AuthStatus
 from ductor_bot.cli.types import AgentResponse
 from ductor_bot.config import AgentConfig, RepoConfig
 from ductor_bot.errors import CLIError, CronError, SessionError, StreamError, WorkspaceError
+from ductor_bot.infra.inflight import InflightTurn
+from ductor_bot.infra.scope_limiter import ForegroundScopeLimiter
 from ductor_bot.orchestrator.core import Orchestrator
 from ductor_bot.session.key import SessionKey
 from ductor_bot.workspace.paths import DuctorPaths
@@ -41,6 +44,34 @@ async def test_new_command(orch: Orchestrator) -> None:
     result = await orch.handle_message(SessionKey(chat_id=1), "/new")
     assert "session reset" in result.text.lower()
     mock_kill.assert_called_once_with(1)
+
+
+async def test_abort_in_topic_does_not_cancel_sibling_topic_scope(orch: Orchestrator) -> None:
+    key_a = SessionKey(chat_id=10, topic_id=101)
+    key_b = SessionKey(chat_id=10, topic_id=202)
+    session_a = await orch._sessions.set_repo(key_a, "repo-a", "C:/repo-a")
+    session_a.session_id = "thread-a"
+    await orch._sessions.update_session(session_a)
+    session_b = await orch._sessions.set_repo(key_b, "repo-b", "C:/repo-b")
+    session_b.session_id = "thread-b"
+    await orch._sessions.update_session(session_b)
+    kill_all = AsyncMock(return_value=1)
+    background = MagicMock()
+    background.cancel_all = AsyncMock(return_value=1)
+    orch._observers.background = background
+    orch._named_sessions.end_all = MagicMock(return_value=99)
+    orch._inflight_tracker.complete = MagicMock()
+    orch._inflight_tracker.complete_scope = MagicMock()
+    object.__setattr__(orch._process_registry, "kill_all", kill_all)
+
+    killed = await orch.abort(10, topic_id=101)
+
+    assert killed == 2
+    kill_all.assert_awaited_once_with(10, topic_id=101)
+    background.cancel_all.assert_awaited_once_with(10, topic_id=101)
+    orch._named_sessions.end_all.assert_not_called()
+    orch._inflight_tracker.complete.assert_not_called()
+    orch._inflight_tracker.complete_scope.assert_called_once_with(session_a.scope_id)
 
 
 async def test_new_command_resets_only_active_provider_bucket(orch: Orchestrator) -> None:
@@ -86,6 +117,75 @@ async def test_new_command_preserves_selected_repository(orch: Orchestrator) -> 
     assert active.repo_path == str(repo_dir)
 
 
+async def test_inject_prompt_rejects_scope_mismatch(orch: Orchestrator) -> None:
+    key = SessionKey(chat_id=10, topic_id=22)
+    session = await orch._sessions.set_repo(key, "repo-a", "C:/repo-a")
+    session.session_id = "thread-a"
+    await orch._sessions.update_session(session)
+    execute = AsyncMock(return_value=_mock_response())
+    object.__setattr__(orch._cli_service, "execute", execute)
+
+    result = await orch.inject_prompt(
+        "hello",
+        10,
+        "test",
+        topic_id=22,
+        scope_id="wrong-scope",
+        repo_path="C:/repo-a",
+        repo_id="repo-a",
+        provider_session_id="thread-a",
+    )
+
+    assert "scope mismatch" in result.lower()
+    execute.assert_not_awaited()
+
+
+async def test_foreground_scope_cap_rejects_second_distinct_topic(orch: Orchestrator) -> None:
+    orch._foreground_scope_limiter = ForegroundScopeLimiter(max_parallel_scopes=1)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _execute(_request: object) -> AgentResponse:
+        started.set()
+        await release.wait()
+        return _mock_response(result="first done")
+
+    execute = AsyncMock(side_effect=_execute)
+    object.__setattr__(orch._cli_service, "execute", execute)
+
+    first_task = asyncio.create_task(
+        orch.handle_message(SessionKey(chat_id=1, topic_id=10), "First")
+    )
+    await started.wait()
+
+    second = await orch.handle_message(SessionKey(chat_id=1, topic_id=20), "Second")
+
+    assert "Maximum of 1 parallel scopes" in second.text
+    assert execute.await_count == 1
+
+    release.set()
+    first = await first_task
+    assert first.text == "first done"
+
+
+async def test_foreground_scope_cap_releases_after_completion(orch: Orchestrator) -> None:
+    orch._foreground_scope_limiter = ForegroundScopeLimiter(max_parallel_scopes=1)
+    execute = AsyncMock(
+        side_effect=[
+            _mock_response(result="first done", session_id="sess-a"),
+            _mock_response(result="second done", session_id="sess-b"),
+        ]
+    )
+    object.__setattr__(orch._cli_service, "execute", execute)
+
+    first = await orch.handle_message(SessionKey(chat_id=1, topic_id=10), "First")
+    second = await orch.handle_message(SessionKey(chat_id=1, topic_id=20), "Second")
+
+    assert first.text == "first done"
+    assert second.text == "second done"
+    assert execute.await_count == 2
+
+
 async def test_ensure_session_terminal_passes_codex_backend(orch: Orchestrator) -> None:
     orch._config.execution.visible_terminal = True
     orch._config.execution.codex_backend = "app-server"
@@ -100,6 +200,7 @@ async def test_ensure_session_terminal_passes_codex_backend(orch: Orchestrator) 
             cwd="C:/repo",
         )
 
+    assert ensure_terminal.await_args is not None
     cfg = ensure_terminal.await_args.args[0]
     assert cfg.codex_backend == "app-server"
 
@@ -141,6 +242,28 @@ async def test_stop_aborts_nothing_running(orch: Orchestrator) -> None:
     assert killed == 0
 
 
+async def test_abort_clears_persisted_inflight_turn(orch: Orchestrator) -> None:
+    orch._inflight_tracker.begin(
+        InflightTurn(
+            chat_id=1,
+            provider="codex",
+            model="gpt-5.5",
+            session_id="sid-123",
+            prompt_preview="stuck prompt",
+            started_at="2026-05-02T16:32:13+00:00",
+            is_recovery=False,
+            path="normal",
+        )
+    )
+
+    assert orch.paths.inflight_turns_path.exists()
+
+    killed = await orch.abort(1)
+
+    assert killed == 0
+    assert not orch.paths.inflight_turns_path.exists()
+
+
 async def test_status_command(orch: Orchestrator) -> None:
     result = await orch.handle_message(SessionKey(chat_id=1), "/status")
     assert "Model:" in result.text
@@ -174,6 +297,18 @@ async def test_directive_with_text(orch: Orchestrator) -> None:
     request = mock_execute.call_args[0][0]
     assert request.model_override == "sonnet"
     assert request.prompt.startswith("Hello")
+
+
+async def test_plan_prefix_sets_codex_collaboration_mode(orch: Orchestrator) -> None:
+    mock_execute = AsyncMock(return_value=_mock_response())
+    object.__setattr__(orch._cli_service, "execute", mock_execute)
+
+    await orch.handle_message(SessionKey(chat_id=1), "/plan Draft migration steps")
+
+    request = mock_execute.call_args.args[0]
+    assert request.prompt.startswith("Draft migration steps")
+    assert "/plan" not in request.prompt
+    assert request.codex_collaboration_mode == "plan"
 
 
 # -- streaming --
@@ -511,7 +646,13 @@ async def test_handle_heartbeat_delegates_to_flow(orch: Orchestrator) -> None:
         result = await orch.handle_heartbeat(SessionKey(chat_id=42))
 
     assert result == "Alert: something happened"
-    mock_flow.assert_awaited_once_with(orch, SessionKey(chat_id=42), prompt=None, ack_token=None)
+    mock_flow.assert_awaited_once_with(
+        orch,
+        SessionKey(chat_id=42),
+        prompt=None,
+        ack_token=None,
+        ignore_cooldown=False,
+    )
 
 
 async def test_handle_heartbeat_returns_none_on_ack(orch: Orchestrator) -> None:
@@ -523,6 +664,53 @@ async def test_handle_heartbeat_returns_none_on_ack(orch: Orchestrator) -> None:
         result = await orch.handle_heartbeat(SessionKey(chat_id=42))
 
     assert result is None
+
+
+async def test_handle_heartbeat_skips_when_session_lock_busy(orch: Orchestrator) -> None:
+    pool = LockPool()
+    orch._lock_pool = pool
+    key = SessionKey(chat_id=42)
+    lock = pool.get(key.lock_key)
+
+    await lock.acquire()
+    try:
+        with patch(
+            "ductor_bot.orchestrator.core.heartbeat_flow",
+            new_callable=AsyncMock,
+            return_value="should not run",
+        ) as mock_flow:
+            result = await orch.handle_heartbeat(key)
+    finally:
+        lock.release()
+
+    assert result is None
+    mock_flow.assert_not_awaited()
+
+
+async def test_handle_heartbeat_uses_shared_session_lock(orch: Orchestrator) -> None:
+    pool = LockPool()
+    orch._lock_pool = pool
+    key = SessionKey(chat_id=42)
+
+    async def _heartbeat_flow(
+        _orch: Orchestrator,
+        session_key: SessionKey,
+        *,
+        prompt: str | None = None,
+        ack_token: str | None = None,
+        ignore_cooldown: bool = False,
+    ) -> str:
+        assert prompt is None
+        assert ack_token is None
+        assert ignore_cooldown is False
+        assert pool.is_locked(session_key.lock_key)
+        return "Alert"
+
+    with patch("ductor_bot.orchestrator.core.heartbeat_flow", side_effect=_heartbeat_flow):
+        result = await orch.handle_heartbeat(key)
+
+    assert result == "Alert"
+    assert pool.is_locked(key.lock_key) is False
 
 
 # ---------------------------------------------------------------------------

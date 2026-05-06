@@ -19,10 +19,10 @@ Design notes:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import time
-from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING
 
 from ductor_bot.cli.types import AgentRequest
@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from ductor_bot.workspace.paths import DuctorPaths
 
 logger = logging.getLogger(__name__)
+_SILENT_TURN_TIMEOUT_SECONDS = 60.0
 
 
 class MemoryFlusher:
@@ -59,20 +60,37 @@ class MemoryFlusher:
         self._lock_pool = lock_pool
         self._boundary_seen: set[SessionKey] = set()
         self._last_flushed: dict[SessionKey, float] = {}
+        self._maintenance_locks: dict[SessionKey, asyncio.Lock] = {}
+        self._scheduled: set[asyncio.Task[None]] = set()
 
     def set_lock_pool(self, lock_pool: LockPool) -> None:
         """Attach the shared ``LockPool`` after construction (late wiring)."""
         self._lock_pool = lock_pool
 
-    def _session_lock(self, key: SessionKey) -> AbstractAsyncContextManager[object]:
-        """Return an async context manager for the per-session lock.
+    def _maintenance_lock(self, key: SessionKey) -> asyncio.Lock:
+        lock = self._maintenance_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._maintenance_locks[key] = lock
+        return lock
 
-        Falls back to ``nullcontext`` when no ``LockPool`` is attached so
-        ``MemoryFlusher`` remains usable unlocked (e.g. in unit tests).
+    def schedule(self, key: SessionKey, session: SessionData) -> None:
+        """Run memory maintenance outside the user-turn lock.
+
+        Silent maintenance must never hold up Telegram replies. It is scheduled
+        after the foreground response path returns and guarded by an internal
+        lock so duplicate compactions do not overlap.
         """
-        if self._lock_pool is None:
-            return contextlib.nullcontext()
-        return self._lock_pool.get(key.lock_key)
+        if not self.should_flush(key):
+            return
+        task = asyncio.create_task(self._scheduled_flush(key, session))
+        self._scheduled.add(task)
+        task.add_done_callback(self._scheduled.discard)
+        task.add_done_callback(_log_scheduled_error)
+
+    async def _scheduled_flush(self, key: SessionKey, session: SessionData) -> None:
+        await asyncio.sleep(0)
+        await self.maybe_flush(key, session)
 
     def mark_boundary(self, key: SessionKey) -> None:
         """Record that a CompactBoundaryEvent was seen for this session."""
@@ -98,11 +116,12 @@ class MemoryFlusher:
 
     async def maybe_flush(self, key: SessionKey, session: SessionData) -> None:
         """Run the silent flush turn if due, and compaction if file is large."""
-        if not self.should_flush(key):
-            return
-        await self.flush(key, session)
-        if self.should_compact():
-            await self.compact(key, session)
+        async with self._maintenance_lock(key):
+            if not self.should_flush(key):
+                return
+            await self.flush(key, session)
+            if self.should_compact():
+                await self.compact(key, session)
 
     async def flush(self, key: SessionKey, session: SessionData) -> None:
         """Run a silent flush turn resuming the current session."""
@@ -120,12 +139,12 @@ class MemoryFlusher:
             model_override=session.model,
             working_dir_override=session.repo_path,
             resume_session=session_id,
+            timeout_seconds=_SILENT_TURN_TIMEOUT_SECONDS,
             process_label="memory_flush",
         )
         logger.info("Memory flush firing chat=%d session=%s", key.chat_id, session_id[:8])
         try:
-            async with self._session_lock(key):
-                await self._cli.execute(request)
+            await self._cli.execute(request)
         except (CLIError, RuntimeError, OSError) as exc:
             logger.warning("Memory flush failed chat=%d: %s", key.chat_id, exc)
         finally:
@@ -151,6 +170,7 @@ class MemoryFlusher:
             model_override=session.model,
             working_dir_override=session.repo_path,
             resume_session=session_id,
+            timeout_seconds=_SILENT_TURN_TIMEOUT_SECONDS,
             process_label="memory_compact",
         )
         logger.info(
@@ -159,8 +179,7 @@ class MemoryFlusher:
             session_id[:8],
         )
         try:
-            async with self._session_lock(key):
-                await self._cli.execute(request)
+            await self._cli.execute(request)
         except (CLIError, RuntimeError, OSError) as exc:
             logger.warning("Memory compaction failed chat=%d: %s", key.chat_id, exc)
 
@@ -188,3 +207,12 @@ class MemoryFlusher:
             default_prompt = MemoryCompactionConfig.model_fields["prompt"].default
             assert isinstance(default_prompt, str)
             return default_prompt.format(**fmt_kwargs)
+
+
+def _log_scheduled_error(task: asyncio.Task[None]) -> None:
+    if task.cancelled():
+        return
+    with contextlib.suppress(Exception):
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("Scheduled memory maintenance failed: %s", exc)

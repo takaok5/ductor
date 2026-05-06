@@ -272,6 +272,10 @@ class InternalAgentAPI:
             model_override=data.get("model") or "",
             thinking_override=data.get("thinking") or "",
             priority=normalise_priority(data.get("priority")),
+            scope_id=data.get("scope_id") or "",
+            repo_path=data.get("repo_path") or "",
+            repo_id=data.get("repo_id") or "",
+            provider_session_id=data.get("provider_session_id") or "",
         )
 
         try:

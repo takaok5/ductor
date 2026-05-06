@@ -18,6 +18,14 @@ if TYPE_CHECKING:
 RSC_PREFIX = "rsc:"
 
 
+class RepoSwitchBlockedError(ValueError):
+    """Raised when switching the current scope repository is unsafe."""
+
+    def __init__(self, response: SelectorResponse) -> None:
+        super().__init__(response.text)
+        self.response = response
+
+
 def is_repo_selector_callback(data: str) -> bool:
     """Return True if *data* belongs to the repo selector."""
     return data.startswith(RSC_PREFIX)
@@ -73,10 +81,144 @@ async def _persist_repo_list(orch: Orchestrator) -> None:
     )
 
 
+def _same_repo(current_name: str | None, current_path: str | None, name: str, path: str) -> bool:
+    if current_name and current_name.strip().casefold() == name.strip().casefold():
+        return True
+    if not current_path:
+        return False
+    try:
+        current = str(Path(current_path).expanduser().resolve()).casefold()
+    except OSError:
+        current = str(Path(current_path).expanduser()).casefold()
+    try:
+        target = str(Path(path).expanduser().resolve()).casefold()
+    except OSError:
+        target = str(Path(path).expanduser()).casefold()
+    return current == target
+
+
+def _task_matches_scope(task: object, *, scope_id: str, key: SessionKey) -> bool:
+    task_scope = getattr(task, "scope_id", "")
+    if scope_id and task_scope == scope_id:
+        return True
+    if task_scope:
+        return False
+    return getattr(task, "chat_id", None) == key.chat_id and getattr(task, "thread_id", None) == key.topic_id
+
+
+def _active_task_blocked(orch: Orchestrator, key: SessionKey, scope_id: str) -> bool:
+    hub = orch.task_hub
+    if hub is None:
+        return False
+    return any(_task_matches_scope(task, scope_id=scope_id, key=key) for task in hub.active_tasks(key.chat_id))
+
+
+async def repo_switch_guard_response(
+    orch: Orchestrator,
+    key: SessionKey,
+    repo_name: str,
+    repo_path: str,
+    *,
+    has_queued_prompt: bool = False,
+) -> SelectorResponse | None:
+    """Build a blocking response when changing repo would mutate a busy scope."""
+    session = await orch._sessions.get_active(key)
+    if session is None:
+        return None
+    if _same_repo(session.repo_name, session.repo_path, repo_name, repo_path):
+        return None
+
+    blockers: list[str] = []
+    if orch.is_chat_busy(key.chat_id, key.topic_id):
+        blockers.append("active foreground process")
+    if _active_task_blocked(orch, key, session.scope_id):
+        blockers.append("active background task")
+    if orch.inflight_tracker.has_scope(session.scope_id):
+        blockers.append("in-flight turn recovery record")
+    if session.auto_continue_enabled:
+        blockers.append("Auto continua is ON")
+    if has_queued_prompt:
+        blockers.append("queued prompt")
+
+    if not blockers:
+        return None
+
+    choices = "\n".join(
+        [
+            f"- Start a new session/topic on repo `{repo_name}`.",
+            "- Stop current scope, wait for it to finish, then retry switch.",
+            "- Cancel and keep the current repository.",
+        ]
+    )
+    body = fmt(
+        "Repository switch blocked",
+        SEP,
+        f"Target: `{repo_name}`\nPath: `{repo_path}`",
+        SEP,
+        "Current scope is not safe to mutate:",
+        "\n".join(f"- {blocker}" for blocker in blockers),
+        SEP,
+        "Safe choices:",
+        choices,
+    )
+    return SelectorResponse(
+        text=body,
+        buttons=ButtonGrid(
+            rows=[
+                [Button(text="New session/topic", callback_data="qk:cmd:session")],
+                [Button(text="Cancel", callback_data=f"{RSC_PREFIX}r")],
+                [Button(text="Control Panel", callback_data="qk:cmd:control")],
+            ]
+        ),
+    )
+
+
+async def repo_switch_guard_response_for_name(
+    orch: Orchestrator,
+    key: SessionKey,
+    repo_name: str,
+    *,
+    has_queued_prompt: bool = False,
+) -> SelectorResponse | None:
+    """Build a repo switch guard response for a configured repo name."""
+    repo = _find_repo(orch, repo_name)
+    if repo is None:
+        return None
+    path = await asyncio.to_thread(lambda: Path(repo.path).expanduser().resolve())
+    return await repo_switch_guard_response(
+        orch,
+        key,
+        repo.name,
+        str(path),
+        has_queued_prompt=has_queued_prompt,
+    )
+
+
+async def _raise_if_repo_switch_blocked(
+    orch: Orchestrator,
+    key: SessionKey,
+    repo_name: str,
+    repo_path: str,
+    *,
+    has_queued_prompt: bool = False,
+) -> None:
+    response = await repo_switch_guard_response(
+        orch,
+        key,
+        repo_name,
+        repo_path,
+        has_queued_prompt=has_queued_prompt,
+    )
+    if response is not None:
+        raise RepoSwitchBlockedError(response)
+
+
 async def select_or_add_repo(
     orch: Orchestrator,
     key: SessionKey,
     repo_ref: str,
+    *,
+    has_queued_prompt: bool = False,
 ) -> tuple[str, str, bool]:
     """Select configured repo by name or add a new repo from a Windows path."""
     cleaned = repo_ref.strip()
@@ -85,7 +227,12 @@ async def select_or_add_repo(
         raise ValueError(msg)
 
     if not _looks_like_path(cleaned):
-        name, path = await select_repo_by_name(orch, key, cleaned)
+        name, path = await select_repo_by_name(
+            orch,
+            key,
+            cleaned,
+            has_queued_prompt=has_queued_prompt,
+        )
         return name, path, False
 
     raw_path = cleaned.strip('"').strip("'")
@@ -97,11 +244,25 @@ async def select_or_add_repo(
     existing = _find_repo_by_path(orch, resolved)
     if existing is None:
         repo_name = _unique_repo_name(orch, _slug_repo_name(resolved))
+        await _raise_if_repo_switch_blocked(
+            orch,
+            key,
+            repo_name,
+            str(resolved),
+            has_queued_prompt=has_queued_prompt,
+        )
         existing = RepoConfig(name=repo_name, path=str(resolved))
         orch._config.repos.append(existing)
         await _persist_repo_list(orch)
         added = True
     else:
+        await _raise_if_repo_switch_blocked(
+            orch,
+            key,
+            existing.name,
+            str(resolved),
+            has_queued_prompt=has_queued_prompt,
+        )
         added = False
 
     await orch._sessions.set_repo(key, existing.name, str(resolved))
@@ -112,6 +273,8 @@ async def select_repo_by_name(
     orch: Orchestrator,
     key: SessionKey,
     repo_name: str,
+    *,
+    has_queued_prompt: bool = False,
 ) -> tuple[str, str]:
     """Validate a configured repo and persist it for the session key."""
     repo = _find_repo(orch, repo_name)
@@ -124,6 +287,13 @@ async def select_repo_by_name(
         msg = f"Repository path does not exist: `{path}`"
         raise ValueError(msg)
 
+    await _raise_if_repo_switch_blocked(
+        orch,
+        key,
+        repo.name,
+        str(path),
+        has_queued_prompt=has_queued_prompt,
+    )
     await orch._sessions.set_repo(key, repo.name, str(path))
     return repo.name, str(path)
 
@@ -133,7 +303,13 @@ async def repo_selector_start(orch: Orchestrator, key: SessionKey) -> SelectorRe
     return await _build_page(orch, key)
 
 
-async def handle_repo_callback(orch: Orchestrator, key: SessionKey, data: str) -> SelectorResponse:
+async def handle_repo_callback(
+    orch: Orchestrator,
+    key: SessionKey,
+    data: str,
+    *,
+    has_queued_prompt: bool = False,
+) -> SelectorResponse:
     """Route ``rsc:*`` callback actions for the repo selector."""
     action = data[len(RSC_PREFIX) :]
     if action == "r":
@@ -141,7 +317,14 @@ async def handle_repo_callback(orch: Orchestrator, key: SessionKey, data: str) -
     if action.startswith("s:"):
         repo_name = action[2:]
         try:
-            selected_name, selected_path = await select_repo_by_name(orch, key, repo_name)
+            selected_name, selected_path = await select_repo_by_name(
+                orch,
+                key,
+                repo_name,
+                has_queued_prompt=has_queued_prompt,
+            )
+        except RepoSwitchBlockedError as exc:
+            return exc.response
         except ValueError as exc:
             return await _build_page(orch, key, note=str(exc))
         return await _build_page(

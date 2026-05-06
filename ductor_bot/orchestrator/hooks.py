@@ -113,14 +113,17 @@ DELEGATION_BRIEF = MessageHook(
         "Any work that will likely take >30 seconds — delegate it. "
         "The worker gets your instructions, runs independently, and reports back. "
         "You keep chatting with the user while it works.\n"
-        '- **Create**: tools/task_tools/create_task.py --name "..." "prompt with ALL context"\n'
-        "- **Cancel**: tools/task_tools/cancel_task.py TASK_ID\n"
-        '- **Resume**: tools/task_tools/resume_task.py TASK_ID "follow-up"\n'
+        "Task tools are Ductor runners, not native provider tools. From an attached repo cwd, "
+        "use the DUCTOR_HOME path instead of a repo-relative `tools/...` path.\n"
+        '- **Create**: python "$env:DUCTOR_HOME\\workspace\\tools\\task_tools\\create_task.py" --name "..." "prompt with ALL context"\n'
+        '- **Cancel**: python "$env:DUCTOR_HOME\\workspace\\tools\\task_tools\\cancel_task.py" TASK_ID\n'
+        '- **Resume**: python "$env:DUCTOR_HOME\\workspace\\tools\\task_tools\\resume_task.py" TASK_ID "follow-up"\n'
+        '  POSIX shell form: `python "$DUCTOR_HOME/workspace/tools/task_tools/create_task.py" ...`.\n'
         "  Resume keeps the worker's full context — use for refining results, "
         "follow-ups, or delivering answers after a worker question.\n"
         "- **Worker questions**: If a worker asks you something and you don't know "
         "→ ask the user → resume the task with the answer.\n"
-        "Full docs: tools/task_tools/CLAUDE/GEMINI/AGENTS.md."
+        "Full docs: `$env:DUCTOR_HOME\\workspace\\tools\\task_tools\\CLAUDE/GEMINI/AGENTS.md`."
     ),
 )
 
@@ -130,7 +133,9 @@ DELEGATION_REMINDER = MessageHook(
     suffix=(
         "## TASK REMINDER\n"
         "Delegate work >30s to background tasks. Resume completed tasks for follow-ups "
-        "instead of creating new ones (keeps context). Docs: tools/task_tools/CLAUDE/GEMINI/AGENTS.md."
+        "instead of creating new ones (keeps context). Use "
+        '`python "$env:DUCTOR_HOME\\workspace\\tools\\task_tools\\create_task.py" ...` '
+        "from repo cwd."
     ),
 )
 

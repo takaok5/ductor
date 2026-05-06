@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import json
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from ductor_bot.cli.types import AgentResponse
+from ductor_bot.cli.types import AgentRequest, AgentResponse
 from ductor_bot.orchestrator.core import Orchestrator
 from ductor_bot.orchestrator.flows import (
     StreamingCallbacks,
+    _begin_inflight,
     _finish_normal,
+    _prepare_normal,
     _strip_ack_token,
     _update_session,
+    heartbeat_flow,
     normal,
     normal_streaming,
 )
@@ -44,6 +49,34 @@ async def _establish_session(orch: Orchestrator) -> None:
     mock_exec = AsyncMock(return_value=_mock_response())
     object.__setattr__(orch._cli_service, "execute", mock_exec)
     await normal(orch, SessionKey(chat_id=1), "Setup")
+
+
+def test_begin_inflight_persists_scope_metadata(orch: Orchestrator) -> None:
+    session = SessionData(
+        100,
+        topic_id=10,
+        provider="codex",
+        model="gpt-5.5",
+        repo_path="C:/repo-a",
+        provider_sessions={"codex": {"session_id": "thread-a"}},
+    )
+    request = AgentRequest(
+        prompt="hello",
+        chat_id=100,
+        topic_id=10,
+        provider_override="codex",
+        model_override="gpt-5.5",
+    )
+
+    scope_id = _begin_inflight(orch, request, session)
+
+    data = json.loads(orch.paths.inflight_turns_path.read_text(encoding="utf-8"))
+    turn = data["turns"][scope_id]
+    assert turn["chat_id"] == 100
+    assert turn["topic_id"] == 10
+    assert turn["provider_session_id"] == "thread-a"
+    assert turn["repo_path"] == "C:/repo-a"
+    assert turn["scope_id"] == scope_id
 
 
 # -- normal flow --
@@ -83,6 +116,22 @@ async def test_normal_resume_session_no_append(orch: Orchestrator) -> None:
     request = second_call[0][0]
     assert request.append_system_prompt is None
     assert request.resume_session is not None
+
+
+async def test_normal_applies_response_profile_on_resumed_session(orch: Orchestrator) -> None:
+    mock_execute = AsyncMock(return_value=_mock_response())
+    object.__setattr__(orch._cli_service, "execute", mock_execute)
+
+    key = SessionKey(chat_id=1)
+    await normal(orch, key, "Hello")
+    await orch._sessions.set_response_profile(key, "technical")
+    await normal(orch, key, "Follow up")
+
+    second_call = mock_execute.call_args_list[1]
+    request = second_call[0][0]
+    assert request.resume_session is not None
+    assert request.append_system_prompt is not None
+    assert "Response profile: technical" in request.append_system_prompt
 
 
 async def test_normal_error_preserves_session(orch: Orchestrator) -> None:
@@ -199,6 +248,27 @@ async def test_normal_reuses_external_terminal_instead_of_opening_fork(
     assert session.repo_path == "C:/UNREGISTERED_APP"
 
 
+async def test_normal_does_not_auto_launch_cmd_for_codex_app_server_without_external_terminal(
+    orch: Orchestrator,
+) -> None:
+    orch._config.provider = "codex"
+    orch._config.model = "gpt-5.5"
+    orch._config.execution.visible_terminal = True
+    orch._config.execution.codex_backend = "app-server"
+    mock_execute = AsyncMock(return_value=_mock_response(session_id="codex-sess-456"))
+    ensure_terminal = AsyncMock(return_value=MagicMock(process=MagicMock(pid=999)))
+    object.__setattr__(orch._cli_service, "execute", mock_execute)
+    object.__setattr__(orch, "ensure_session_terminal", ensure_terminal)
+
+    with patch(
+        "ductor_bot.orchestrator.flows.find_external_session",
+        new=AsyncMock(return_value=None),
+    ):
+        await normal(orch, SessionKey(chat_id=1), "Hello", model_override="gpt-5.5")
+
+    ensure_terminal.assert_not_awaited()
+
+
 async def test_streaming_opens_interactive_terminal_when_enabled(orch: Orchestrator) -> None:
     orch._config.execution.visible_terminal = True
     mock_streaming = AsyncMock(return_value=_mock_response(session_id="sess-456"))
@@ -227,6 +297,38 @@ async def test_normal_uses_selected_repo_as_working_directory(orch: Orchestrator
 
     request = mock_execute.call_args[0][0]
     assert request.working_dir_override == str(repo_dir)
+
+
+async def test_prepare_normal_sets_distinct_provider_process_scope_by_topic_and_repo(
+    orch: Orchestrator,
+) -> None:
+    key_a = SessionKey(chat_id=1, topic_id=10)
+    key_b = SessionKey(chat_id=1, topic_id=20)
+    await orch._sessions.set_repo(key_a, "repo-a", "C:/repos/a")
+    await orch._sessions.set_repo(key_b, "repo-b", "C:/repos/b")
+
+    request_a, _session_a = await _prepare_normal(orch, key_a, "Hello A")
+    request_b, _session_b = await _prepare_normal(orch, key_b, "Hello B")
+
+    assert request_a.working_dir_override == "C:/repos/a"
+    assert request_b.working_dir_override == "C:/repos/b"
+    assert request_a.provider_process_scope_id
+    assert request_b.provider_process_scope_id
+    assert request_a.provider_process_scope_id != request_b.provider_process_scope_id
+
+
+async def test_provider_process_scope_stays_stable_after_session_id_update(
+    orch: Orchestrator,
+) -> None:
+    key = SessionKey(chat_id=1, topic_id=10)
+    await orch._sessions.set_repo(key, "repo-a", "C:/repos/a")
+
+    first_request, session = await _prepare_normal(orch, key, "Hello")
+    await _update_session(orch, session, _mock_response(session_id="provider-thread-a"))
+    second_request, _session = await _prepare_normal(orch, key, "Follow up")
+
+    assert first_request.provider_process_scope_id == second_request.provider_process_scope_id
+    assert second_request.resume_session == "provider-thread-a"
 
 
 async def test_normal_sigkill_recovers_once_then_succeeds(orch: Orchestrator) -> None:
@@ -800,6 +902,35 @@ async def test_normal_abort_on_new_session_returns_empty(orch: Orchestrator) -> 
 
     result = await normal(orch, SessionKey(chat_id=1), "Hello")
     assert result.text == ""
+
+
+async def test_heartbeat_flow_promotes_auto_continue_sessions_away_from_ack(orch: Orchestrator) -> None:
+    _req_model, req_provider = orch.resolve_runtime_target(orch._config.model)
+    session = MagicMock(
+        session_id="sess-123",
+        provider=req_provider,
+        last_active=(datetime.now(UTC) - timedelta(minutes=10)).isoformat(),
+        auto_continue_enabled=True,
+    )
+    object.__setattr__(orch._sessions, "get_active", AsyncMock(return_value=session))
+    object.__setattr__(orch._sessions, "sync_session_target", AsyncMock())
+    execute = AsyncMock(return_value=AgentResponse(result="HEARTBEAT_OK", is_error=False))
+    object.__setattr__(orch._cli_service, "execute", execute)
+
+    result = await heartbeat_flow(
+        orch,
+        SessionKey(chat_id=1),
+        prompt="Operator objective:\nProsegui il lavoro.\n\nReply exactly `HEARTBEAT_OK` if no action is needed.",
+        ack_token="HEARTBEAT_OK",
+        ignore_cooldown=True,
+    )
+
+    assert result is None
+    assert execute.await_args is not None
+    request = execute.await_args.args[0]
+    assert "not a heartbeat" in request.prompt
+    assert "never reply HEARTBEAT_OK" in request.prompt
+    assert "Configured loop prompt" in request.prompt
 
 
 def test_is_invalid_session_matches_no_conversation_found() -> None:

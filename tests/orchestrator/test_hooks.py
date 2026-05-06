@@ -10,6 +10,7 @@ from ductor_bot.cli.types import AgentResponse
 from ductor_bot.orchestrator.core import Orchestrator
 from ductor_bot.orchestrator.flows import normal
 from ductor_bot.orchestrator.hooks import (
+    DELEGATION_BRIEF,
     MAINMEMORY_REMINDER,
     HookContext,
     MessageHook,
@@ -111,6 +112,14 @@ class TestMainmemoryReminder:
     def test_suffix_contains_key_phrases(self) -> None:
         assert "MAINMEMORY.md" in MAINMEMORY_REMINDER.suffix
         assert "MEMORY CHECK" in MAINMEMORY_REMINDER.suffix
+
+
+class TestDelegationBrief:
+    def test_task_runner_uses_ductor_home_not_repo_relative_path(self) -> None:
+        assert "Ductor runners, not native provider tools" in DELEGATION_BRIEF.suffix
+        assert "$env:DUCTOR_HOME" in DELEGATION_BRIEF.suffix
+        assert 'python "$env:DUCTOR_HOME\\workspace\\tools\\task_tools\\create_task.py"' in DELEGATION_BRIEF.suffix
+        assert "- **Create**: tools/task_tools/create_task.py" not in DELEGATION_BRIEF.suffix
 
 
 # ---------------------------------------------------------------------------

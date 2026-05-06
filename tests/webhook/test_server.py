@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac as hmac_mod
 import json
@@ -284,6 +285,107 @@ class TestRateLimiting:
         finally:
             await client.close()
 
+    async def test_unauthorized_requests_do_not_consume_rate_limit(self, tmp_path: Any) -> None:
+        config = _make_config(rate_limit_per_minute=1)
+        hooks_path = tmp_path / "webhooks.json"
+        manager = WebhookManager(hooks_path=hooks_path)
+        manager.add_hook(_make_hook())
+
+        server = WebhookServer(config, manager)
+        server.set_dispatch_handler(
+            AsyncMock(
+                return_value=WebhookResult(
+                    hook_id="test-hook",
+                    hook_title="Test",
+                    mode="wake",
+                    result_text="ok",
+                    status="success",
+                )
+            )
+        )
+
+        app = web.Application(client_max_size=config.max_body_bytes)
+        app.router.add_get("/health", server._handle_health)
+        app.router.add_post("/hooks/{hook_id}", server._handle_hook)
+
+        test_server = TestServer(app)
+        client = TestClient(test_server)
+        await client.start_server()
+
+        try:
+            resp = await client.post(
+                "/hooks/test-hook",
+                headers=_auth_headers("wrong-token"),
+                data=json.dumps({"msg": "bad"}),
+            )
+            assert resp.status == 401
+
+            resp = await client.post(
+                "/hooks/test-hook",
+                headers=_auth_headers(),
+                data=json.dumps({"msg": "ok"}),
+            )
+            assert resp.status == 202
+
+            resp = await client.post(
+                "/hooks/test-hook",
+                headers=_auth_headers(),
+                data=json.dumps({"msg": "limited"}),
+            )
+            assert resp.status == 429
+        finally:
+            await client.close()
+
+    async def test_in_flight_limit_rejects_excess_valid_requests(self, tmp_path: Any) -> None:
+        config = _make_config(max_in_flight=1)
+        hooks_path = tmp_path / "webhooks.json"
+        manager = WebhookManager(hooks_path=hooks_path)
+        manager.add_hook(_make_hook())
+
+        release_dispatch = asyncio.Event()
+
+        async def _dispatch(hook_id: str, payload: dict[str, Any]) -> WebhookResult:
+            await release_dispatch.wait()
+            return WebhookResult(
+                hook_id=hook_id,
+                hook_title="Test",
+                mode="wake",
+                result_text=str(payload),
+                status="success",
+            )
+
+        server = WebhookServer(config, manager)
+        server.set_dispatch_handler(_dispatch)
+
+        app = web.Application(client_max_size=config.max_body_bytes)
+        app.router.add_get("/health", server._handle_health)
+        app.router.add_post("/hooks/{hook_id}", server._handle_hook)
+
+        test_server = TestServer(app)
+        client = TestClient(test_server)
+        await client.start_server()
+
+        try:
+            resp = await client.post(
+                "/hooks/test-hook",
+                headers=_auth_headers(),
+                data=json.dumps({"msg": "first"}),
+            )
+            assert resp.status == 202
+
+            resp = await client.post(
+                "/hooks/test-hook",
+                headers=_auth_headers(),
+                data=json.dumps({"msg": "second"}),
+            )
+            assert resp.status == 429
+            data = await resp.json()
+            assert data["error"] == "too_many_in_flight"
+        finally:
+            release_dispatch.set()
+            await asyncio.sleep(0)
+            await client.close()
+
 
 # ---------------------------------------------------------------------------
 # Dispatch
@@ -300,8 +402,6 @@ class TestDispatch:
         assert resp.status == 202
 
         # Give fire-and-forget task a moment to run
-        import asyncio
-
         await asyncio.sleep(0.1)
 
         dispatch_mock = server_client.app[_DISPATCH_MOCK_KEY]

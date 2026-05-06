@@ -35,13 +35,18 @@ class WebhookEntry:
     last_triggered_at: str | None = None
     last_error: str | None = None
 
+    # Optional result routing for hooks created from chat transports.
+    chat_id: int = 0
+    topic_id: int | None = None
+    transport: str = "tg"
+
     # Per-webhook execution overrides
     provider: str | None = None
     model: str | None = None
     reasoning_effort: str | None = None
     cli_parameters: list[str] = field(default_factory=list)
 
-    # Quiet hours (None = use global config defaults)
+    # Quiet hours (None = no quiet-hour restriction)
     quiet_start: int | None = None
     quiet_end: int | None = None
 
@@ -74,6 +79,9 @@ class WebhookEntry:
             "trigger_count": self.trigger_count,
             "last_triggered_at": self.last_triggered_at,
             "last_error": self.last_error,
+            "chat_id": self.chat_id,
+            "topic_id": self.topic_id,
+            "transport": self.transport,
             "provider": self.provider,
             "model": self.model,
             "reasoning_effort": self.reasoning_effort,
@@ -106,6 +114,9 @@ class WebhookEntry:
             trigger_count=data.get("trigger_count", 0),
             last_triggered_at=data.get("last_triggered_at"),
             last_error=data.get("last_error"),
+            chat_id=data.get("chat_id", 0),
+            topic_id=data.get("topic_id"),
+            transport=data.get("transport", "tg"),
             provider=data.get("provider"),
             model=data.get("model"),
             reasoning_effort=data.get("reasoning_effort"),
@@ -125,6 +136,9 @@ class WebhookResult:
     mode: str
     result_text: str
     status: str  # "success" | "error:..."
+    chat_id: int = 0
+    topic_id: int | None = None
+    transport: str = "tg"
 
 
 def render_template(template: str, payload: dict[str, Any]) -> str:

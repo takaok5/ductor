@@ -191,9 +191,9 @@ async def shutdown(orch: Orchestrator) -> None:
     killed = await orch._process_registry.kill_all_active()
     if killed:
         logger.info("Shutdown terminated %d active CLI process(es)", killed)
-    from ductor_bot.cli.codex_app_server import get_shared_codex_app_server_manager
+    from ductor_bot.cli.codex_app_server import stop_all_codex_app_server_managers
 
-    await get_shared_codex_app_server_manager().stop()
+    await stop_all_codex_app_server_managers()
     if orch._api_stop is not None:
         await orch._api_stop()
     await asyncio.to_thread(cleanup_ductor_links, orch._paths)

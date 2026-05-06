@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ductor_bot.cli.stream_events import UserInputRequestEvent
 from ductor_bot.cli.timeout_controller import TimeoutConfig as TCConfig
 from ductor_bot.cli.timeout_controller import TimeoutController
 from ductor_bot.cli.types import AgentRequest, AgentResponse
@@ -20,11 +21,13 @@ from ductor_bot.infra.inflight import InflightTurn
 from ductor_bot.log_context import set_log_context
 from ductor_bot.orchestrator.hooks import HookContext
 from ductor_bot.orchestrator.registry import OrchestratorResult
+from ductor_bot.orchestrator.response_profiles import response_profile_instruction
 from ductor_bot.orchestrator.selectors.external_sessions import (
     adopt_codex_remote_backend,
     find_external_session,
 )
 from ductor_bot.session import SessionData, SessionKey
+from ductor_bot.session.scope import ScopeKey
 from ductor_bot.text.response_format import session_error_text, timeout_error_text
 from ductor_bot.workspace.loader import read_mainmemory
 
@@ -51,6 +54,13 @@ def _path_key(value: str) -> str:
         return str(Path(value).expanduser()).casefold()
 
 
+def _append_prompt_block(current: str | None, block: str) -> str | None:
+    stripped = block.strip()
+    if not stripped:
+        return current
+    return f"{current}\n\n{stripped}" if current else stripped
+
+
 async def _kill_key_processes(orch: Orchestrator, key: SessionKey) -> None:
     if key.topic_id is None:
         await orch._process_registry.kill_all(key.chat_id)
@@ -66,6 +76,9 @@ class StreamingCallbacks:
     on_tool_activity: Callable[[str], Awaitable[None]] | None = field(default=None)
     on_system_status: Callable[[str | None], Awaitable[None]] | None = field(default=None)
     on_reasoning_delta: Callable[[str], Awaitable[None]] | None = field(default=None)
+    on_user_input_request: Callable[[UserInputRequestEvent], Awaitable[None]] | None = field(
+        default=None
+    )
 
 
 def _make_timeout_controller(orch: Orchestrator, kind: str) -> TimeoutController | None:
@@ -84,12 +97,22 @@ def _make_timeout_controller(orch: Orchestrator, kind: str) -> TimeoutController
     )
 
 
+def _provider_process_scope_id(key: SessionKey, session: SessionData) -> str:
+    """Stable provider process scope: chat/topic/repo, excluding provider session id."""
+    return ScopeKey.from_session_key(
+        key,
+        repo_path=session.repo_path,
+        repo_id=session.repo_id,
+    ).slug
+
+
 async def _prepare_normal(
     orch: Orchestrator,
     key: SessionKey,
     text: str,
     *,
     model_override: str | None = None,
+    collaboration_mode: str | None = None,
 ) -> tuple[AgentRequest, SessionData]:
     """Shared setup for normal() and normal_streaming().
 
@@ -130,6 +153,11 @@ async def _prepare_normal(
         if roster:
             append_prompt = f"{append_prompt}\n\n{roster}" if append_prompt else roster
 
+    append_prompt = _append_prompt_block(
+        append_prompt,
+        response_profile_instruction(session.response_profile),
+    )
+
     hook_ctx = HookContext(
         chat_id=key.chat_id,
         message_count=session.message_count,
@@ -151,6 +179,8 @@ async def _prepare_normal(
         resume_session=None if is_new else session.session_id,
         timeout_seconds=timeout_secs,
         timeout_controller=_make_timeout_controller(orch, "normal"),
+        codex_collaboration_mode=collaboration_mode,
+        provider_process_scope_id=_provider_process_scope_id(key, session),
     )
     return request, session
 
@@ -189,7 +219,10 @@ async def _maybe_open_session_terminal(
     )
     if external is not None:
         if orch.config.execution.codex_backend == "app-server":
-            await adopt_codex_remote_backend(external)
+            await adopt_codex_remote_backend(
+                external,
+                provider_process_scope_id=_provider_process_scope_id(key, session),
+            )
         repo_name, repo_path = _repo_from_path(orch, external.cwd)
         await orch._sessions.attach_session(
             key,
@@ -201,6 +234,12 @@ async def _maybe_open_session_terminal(
             label=f"external:{session.provider}",
             pid=external.pid,
             visible=True,
+        )
+        return
+    if session.provider == "codex" and orch.config.execution.codex_backend == "app-server":
+        logger.info(
+            "Skipping automatic visible terminal launch for Codex app-server session=%s",
+            session.session_id[:8],
         )
         return
     terminal = await orch.ensure_session_terminal(
@@ -322,6 +361,7 @@ class _RecoveryContext:
 
     reason: str
     model_override: str | None
+    collaboration_mode: str | None = None
     streaming: bool = False
     cbs: StreamingCallbacks = field(default_factory=StreamingCallbacks)
 
@@ -384,6 +424,7 @@ async def _maybe_recover_session(  # noqa: PLR0913
     ctx = _RecoveryContext(
         reason=reason,
         model_override=model_override,
+        collaboration_mode=request.codex_collaboration_mode,
         streaming=streaming,
         cbs=cbs or StreamingCallbacks(),
     )
@@ -425,13 +466,21 @@ async def _recover_session(
     elif cb.on_system_status is not None:
         await cb.on_system_status("recovering")
 
-    request, session = await _prepare_normal(orch, key, text, model_override=ctx.model_override)
+    request, session = await _prepare_normal(
+        orch,
+        key,
+        text,
+        model_override=ctx.model_override,
+        collaboration_mode=ctx.collaboration_mode,
+    )
     if ctx.streaming:
         response = await orch._cli_service.execute_streaming(
             request,
             on_text_delta=cb.on_text_delta,
             on_tool_activity=cb.on_tool_activity,
             on_system_status=cb.on_system_status,
+            on_reasoning_delta=cb.on_reasoning_delta,
+            on_user_input_request=cb.on_user_input_request,
         )
     else:
         response = await orch._cli_service.execute(request)
@@ -451,21 +500,29 @@ def _begin_inflight(
     session: SessionData,
     *,
     is_recovery: bool = False,
-) -> None:
+) -> str:
     """Record an in-flight turn for crash recovery."""
     model_name, provider_name = _request_target(orch, request)
+    scope = ScopeKey.from_session_data(session)
     orch._inflight_tracker.begin(
         InflightTurn(
+            transport=scope.transport,
             chat_id=request.chat_id,
+            topic_id=scope.topic_id,
             provider=provider_name,
             model=model_name,
             session_id=session.session_id or "",
+            provider_session_id=scope.provider_session_id,
+            repo_path=scope.repo_path,
+            repo_id=scope.repo_id,
+            scope_id=scope.slug,
             prompt_preview=request.prompt[:100],
             started_at=datetime.now(UTC).isoformat(),
             is_recovery=is_recovery,
             path="normal",
         )
     )
+    return scope.slug
 
 
 async def _gemini_missing_config_key_warning(
@@ -494,23 +551,34 @@ async def _gemini_missing_config_key_warning(
     return OrchestratorResult(text=t("gemini.missing_key"))
 
 
-async def normal(  # noqa: PLR0911
+async def normal(  # noqa: PLR0911, PLR0913
     orch: Orchestrator,
     key: SessionKey,
     text: str,
     *,
     model_override: str | None = None,
+    collaboration_mode: str | None = None,
     is_recovery: bool = False,
 ) -> OrchestratorResult:
     """Handle normal conversation with session resume."""
     logger.info("Normal flow starting")
-    request, session = await _prepare_normal(orch, key, text, model_override=model_override)
+    request, session = await _prepare_normal(
+        orch,
+        key,
+        text,
+        model_override=model_override,
+        collaboration_mode=collaboration_mode,
+    )
     warning = await _gemini_missing_config_key_warning(orch, request)
     if warning is not None:
         logger.warning("Gemini API-key mode without configured ductor key")
         return warning
 
-    _begin_inflight(orch, request, session, is_recovery=is_recovery)
+    foreground_scope_id = request.provider_process_scope_id
+    acquire = orch._foreground_scope_limiter.try_acquire(foreground_scope_id)
+    if not acquire.allowed:
+        return OrchestratorResult(text=acquire.reason)
+    inflight_scope_id = _begin_inflight(orch, request, session, is_recovery=is_recovery)
     try:
         response = await orch._cli_service.execute(request)
         outcome = await _maybe_recover_session(
@@ -550,26 +618,38 @@ async def normal(  # noqa: PLR0911
             result.text = f"{_session_recovered_msg()}\n\n{result.text}"
         return result
     finally:
-        orch._inflight_tracker.complete(key.chat_id)
+        orch._inflight_tracker.complete_scope(inflight_scope_id)
+        orch._foreground_scope_limiter.release(foreground_scope_id)
 
 
-async def normal_streaming(  # noqa: PLR0911
+async def normal_streaming(  # noqa: C901, PLR0911, PLR0913
     orch: Orchestrator,
     key: SessionKey,
     text: str,
     *,
     model_override: str | None = None,
+    collaboration_mode: str | None = None,
     cbs: StreamingCallbacks | None = None,
 ) -> OrchestratorResult:
     """Handle normal conversation with streaming output."""
     logger.info("Streaming flow starting")
-    request, session = await _prepare_normal(orch, key, text, model_override=model_override)
+    request, session = await _prepare_normal(
+        orch,
+        key,
+        text,
+        model_override=model_override,
+        collaboration_mode=collaboration_mode,
+    )
     warning = await _gemini_missing_config_key_warning(orch, request)
     if warning is not None:
         logger.warning("Gemini API-key mode without configured ductor key")
         return warning
 
-    _begin_inflight(orch, request, session, is_recovery=False)
+    foreground_scope_id = request.provider_process_scope_id
+    acquire = orch._foreground_scope_limiter.try_acquire(foreground_scope_id)
+    if not acquire.allowed:
+        return OrchestratorResult(text=acquire.reason)
+    inflight_scope_id = _begin_inflight(orch, request, session, is_recovery=False)
     try:
         cb = cbs or StreamingCallbacks()
 
@@ -583,6 +663,7 @@ async def normal_streaming(  # noqa: PLR0911
             on_tool_activity=cb.on_tool_activity,
             on_system_status=cb.on_system_status,
             on_reasoning_delta=cb.on_reasoning_delta,
+            on_user_input_request=cb.on_user_input_request,
             on_compact_boundary=_on_compact if orch._memory_flusher is not None else None,
         )
         outcome = await _maybe_recover_session(
@@ -621,14 +702,15 @@ async def normal_streaming(  # noqa: PLR0911
         await _update_session(orch, session, response)
         await _maybe_open_session_terminal(orch, key, session)
         if orch._memory_flusher is not None:
-            await orch._memory_flusher.maybe_flush(key, session)
+            orch._memory_flusher.schedule(key, session)
         logger.info("Streaming flow completed")
         req_model, _prov = _request_target(orch, request)
         return _finish_normal(
             response, session, orch._config.session_age_warning_hours, model_name=req_model
         )
     finally:
-        orch._inflight_tracker.complete(key.chat_id)
+        orch._inflight_tracker.complete_scope(inflight_scope_id)
+        orch._foreground_scope_limiter.release(foreground_scope_id)
 
 
 def _session_age_note(session: SessionData, warning_hours: int) -> str:
@@ -829,6 +911,7 @@ async def named_session_streaming(
         on_tool_activity=cb.on_tool_activity,
         on_system_status=cb.on_system_status,
         on_reasoning_delta=cb.on_reasoning_delta,
+        on_user_input_request=cb.on_user_input_request,
     )
 
     _reg2 = orch._process_registry
@@ -855,6 +938,7 @@ async def heartbeat_flow(
     *,
     prompt: str | None = None,
     ack_token: str | None = None,
+    ignore_cooldown: bool = False,
 ) -> str | None:
     """Run a heartbeat turn in the existing session.
 
@@ -877,6 +961,9 @@ async def heartbeat_flow(
         logger.debug("Heartbeat skipped: no active session")
         return None
 
+    if getattr(session, "auto_continue_enabled", False) is True:
+        effective_prompt = _heartbeat_auto_continue_prompt(effective_prompt, effective_ack)
+
     set_log_context(session_id=session.session_id)
 
     if session.provider != req_provider:
@@ -891,7 +978,7 @@ async def heartbeat_flow(
 
     idle_seconds = (datetime.now(UTC) - datetime.fromisoformat(session.last_active)).total_seconds()
     cooldown_seconds = hb_cfg.cooldown_minutes * 60
-    if idle_seconds < cooldown_seconds:
+    if not ignore_cooldown and idle_seconds < cooldown_seconds:
         logger.debug(
             "Heartbeat skipped: idle=%ds cooldown=%ds",
             int(idle_seconds),
@@ -923,3 +1010,19 @@ async def heartbeat_flow(
     await _update_session(orch, session, response)
     logger.info("Heartbeat alert chars=%d", len(alert_text))
     return alert_text
+
+
+def _heartbeat_auto_continue_prompt(configured_prompt: str, ack_token: str) -> str:
+    return (
+        "## DUCTOR SCHEDULED AUTO CONTINUA\n"
+        "Trigger: scheduled Telegram loop for a session with Auto continua enabled.\n\n"
+        "This is not a heartbeat or health check; never reply "
+        f"{ack_token}.\n"
+        "Continue the current task only within the active project protocol.\n"
+        "Re-evaluate current state before acting, including any delegated/background task result, "
+        "then perform exactly the next useful cycle.\n"
+        "Do not merely acknowledge transport, bot status, heartbeat state, or the trigger text.\n"
+        "If continuing requires a decision or approval, ask one clear question instead.\n\n"
+        "Configured loop prompt, for objective context only; this scheduled auto-continue contract wins on conflict:\n"
+        f"{configured_prompt}"
+    )

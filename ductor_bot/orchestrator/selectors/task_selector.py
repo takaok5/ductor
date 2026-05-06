@@ -20,6 +20,12 @@ logger = logging.getLogger(__name__)
 TSC_PREFIX = "tsc:"
 
 _FINISHED = frozenset({"done", "failed", "cancelled"})
+_TASKS_EXPLANATION = fmt(
+    "**Cosa significa 'lavoro' qui**",
+    "- **Continua ora** prosegue questa chat/sessione Telegram.",
+    "- **Avvia lavoro ora** apre un lavoro separato; il risultato torna qui.",
+    "- **Programma a orario**, **Ripeti ogni N min** e webhook creano messaggi automatici futuri.",
+)
 
 
 def is_task_selector_callback(data: str) -> bool:
@@ -47,6 +53,10 @@ async def handle_task_callback(
     if action == "r":
         return _build_page(hub, chat_id)
 
+    confirm_resp = _confirmation_for_action(action)
+    if confirm_resp is not None:
+        return confirm_resp
+
     if action == "cancelall":
         count = await hub.cancel_all(chat_id)
         note = t_plural("tasks.cancelled", count) if count else t("tasks.no_running")
@@ -69,6 +79,42 @@ async def handle_task_callback(
     return _build_page(hub, chat_id, note=t("sessions.unknown_action"))
 
 
+def _confirmation_for_action(action: str) -> SelectorResponse | None:
+    if action == "confirm:cancelall":
+        return _confirm_page(
+            title="**Cancel all running tasks?**",
+            body="This will stop every running background task in this chat. No provider prompt will be sent.",
+            confirm_label="Confirm Cancel All",
+            confirm_data="tsc:cancelall",
+        )
+    if action == "confirm:cleanup":
+        return _confirm_page(
+            title="**Delete finished task entries?**",
+            body="This will remove finished task records from this chat. Running and waiting tasks are not affected.",
+            confirm_label="Confirm Delete Finished",
+            confirm_data="tsc:cleanup",
+        )
+    return None
+
+
+def _confirm_page(
+    *,
+    title: str,
+    body: str,
+    confirm_label: str,
+    confirm_data: str,
+) -> SelectorResponse:
+    return SelectorResponse(
+        text=fmt(title, SEP, body, "Tap Back to leave everything unchanged."),
+        buttons=ButtonGrid(
+            rows=[
+                [Button(confirm_label, confirm_data)],
+                [Button("Back", "tsc:r")],
+            ]
+        ),
+    )
+
+
 def _build_page(
     hub: TaskHub,
     chat_id: int,
@@ -85,9 +131,11 @@ def _build_page(
                 t("tasks.header"),
                 SEP,
                 body,
+                _TASKS_EXPLANATION,
                 SEP,
                 t("tasks.hint"),
             ),
+            buttons=_setup_buttons(),
         )
 
     running = [tsk for tsk in all_tasks if tsk.status == "running"]
@@ -102,10 +150,32 @@ def _build_page(
     _append_waiting(waiting, lines, now, has_prev=bool(running))
     _append_finished(finished, lines, now, has_running=bool(running or waiting))
     _append_nav(rows, finished)
+    rows.extend(_setup_buttons().rows)
 
     summary = _summary_line(running, waiting, finished)
-    text = fmt(t("tasks.header"), SEP, "\n".join(lines), SEP, summary, note)
+    text = fmt(t("tasks.header"), SEP, note, _TASKS_EXPLANATION, "\n".join(lines), SEP, summary)
     return SelectorResponse(text=text, buttons=ButtonGrid(rows=rows))
+
+
+def _setup_buttons() -> ButtonGrid:
+    """Operational creation shortcuts shown in the Telegram task panel."""
+    return ButtonGrid(
+        rows=[
+            [
+                Button("Avvia lavoro ora", "tnew:task"),
+            ],
+            [
+                Button("Programma a orario", "tnew:cron"),
+                Button("Ripeti ogni N min", "tnew:loop"),
+            ],
+            [
+                Button("Webhook -> messaggio in chat", "tnew:webhook_wake"),
+            ],
+            [
+                Button("Webhook -> lavoro separato", "tnew:webhook_task"),
+            ],
+        ]
+    )
 
 
 def _append_running(
@@ -128,7 +198,7 @@ def _append_running(
             ]
         )
     if len(running) > 1:
-        rows.append([Button(text=t("tasks.btn_cancel_all"), callback_data="tsc:cancelall")])
+        rows.append([Button(text=t("tasks.btn_cancel_all"), callback_data="tsc:confirm:cancelall")])
 
 
 def _append_waiting(
@@ -173,7 +243,7 @@ def _append_nav(
     ]
     if finished:
         nav_row.append(
-            Button(text=t("tasks.btn_delete_finished"), callback_data="tsc:cleanup"),
+            Button(text=t("tasks.btn_delete_finished"), callback_data="tsc:confirm:cleanup"),
         )
     rows.append(nav_row)
 
