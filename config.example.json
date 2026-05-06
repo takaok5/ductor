@@ -66,6 +66,7 @@
         "enabled": true,
         "interval_minutes": 30,
         "cooldown_minutes": 5,
+        "max_runs_per_hour": 6,
         "quiet_start": 22,
         "quiet_end": 8,
         "prompt": "You are running as a background heartbeat check. Review the current workspace context:\n- Read memory_system/MAINMEMORY.md for user interests and personality\n- Check cron_tasks/ for active projects\n- Think about what might be useful, interesting, or fun for the user\n\nIf you have a creative idea, suggestion, interesting fact, or something the user might enjoy:\nReply with your message directly.\n\nIf nothing needs attention right now:\nReply exactly: HEARTBEAT_OK",
@@ -91,11 +92,14 @@
     },
     "webhooks": {
         "enabled": true,
+        "wake_enabled": true,
+        "wake_max_per_hour": 6,
         "host": "127.0.0.1",
         "port": 8742,
         "token": "YOUR_WEBHOOK_SECRET",
         "max_body_bytes": 262144,
-        "rate_limit_per_minute": 30
+        "rate_limit_per_minute": 30,
+        "max_in_flight": 3
     },
     "api": {
         "enabled": false,

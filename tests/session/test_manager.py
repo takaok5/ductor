@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,58 @@ async def test_resolve_creates_new_session(tmp_path: Path) -> None:
     assert is_new is True
     assert session.chat_id == 1
     assert session.session_id == ""
+    assert session.auto_continue_enabled is False
+
+
+async def test_legacy_session_file_loads_and_resaves_scope_metadata(tmp_path: Path) -> None:
+    sessions_path = tmp_path / "sessions.json"
+    sessions_path.write_text(
+        json.dumps(
+            {
+                "10:22": {
+                    "chat_id": 10,
+                    "provider": "codex",
+                    "model": "gpt-5.5",
+                    "repo_name": "repo-a",
+                    "repo_path": "C:/repo-a",
+                    "session_id": "legacy-thread",
+                    "message_count": 2,
+                    "last_active": "2026-05-06T08:00:00+00:00",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    mgr = SessionManager(sessions_path=sessions_path, config=AgentConfig(idle_timeout_minutes=0))
+
+    session = await mgr.get_active(SessionKey(chat_id=10, topic_id=22))
+
+    assert session is not None
+    assert session.transport == "tg"
+    assert session.topic_id == 22
+    assert session.repo_id == "repo-a"
+    assert session.scope_id
+    assert session.provider_sessions["codex"].session_id == "legacy-thread"
+
+    await mgr.update_session(session)
+    persisted = json.loads(sessions_path.read_text(encoding="utf-8"))
+    assert "tg:10:22" in persisted
+    migrated = persisted["tg:10:22"]
+    assert migrated["scope_id"] == session.scope_id
+    assert migrated["repo_id"] == "repo-a"
+    assert migrated["provider_sessions"]["codex"]["session_id"] == "legacy-thread"
+
+
+async def test_set_auto_continue_persists_for_session(tmp_path: Path) -> None:
+    mgr = _make_manager(tmp_path)
+    key = SessionKey(chat_id=1, topic_id=22)
+
+    enabled = await mgr.set_auto_continue(key, True)
+    reloaded = await mgr.get_active(key)
+
+    assert enabled.auto_continue_enabled is True
+    assert reloaded is not None
+    assert reloaded.auto_continue_enabled is True
 
 
 async def test_resolve_reuses_fresh_session(tmp_path: Path) -> None:
@@ -343,6 +396,63 @@ async def test_separate_chat_ids(tmp_path: Path) -> None:
     assert n1 is True
     assert n2 is True
     assert s1.chat_id != s2.chat_id
+
+
+async def test_scope_metadata_persists_for_two_topic_repos(tmp_path: Path) -> None:
+    path = tmp_path / "sessions.json"
+    mgr = SessionManager(sessions_path=path, config=AgentConfig(provider="codex", model="gpt-5.5"))
+    key_a = SessionKey(chat_id=10, topic_id=101)
+    key_b = SessionKey(chat_id=10, topic_id=202)
+
+    session_a = await mgr.set_repo(key_a, "repo-a", "C:/repo-a")
+    session_a.session_id = "thread-a"
+    await mgr.update_session(session_a)
+    session_b = await mgr.set_repo(key_b, "repo-b", "C:/repo-b")
+    session_b.session_id = "thread-b"
+    await mgr.update_session(session_b)
+
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    entry_a = raw[key_a.storage_key]
+    entry_b = raw[key_b.storage_key]
+    assert entry_a["repo_path"] == "C:/repo-a"
+    assert entry_b["repo_path"] == "C:/repo-b"
+    assert entry_a["repo_id"] == "repo-a"
+    assert entry_b["repo_id"] == "repo-b"
+    assert entry_a["scope_id"] != entry_b["scope_id"]
+
+    reloaded_a = await mgr.get_active(key_a)
+    reloaded_b = await mgr.get_active(key_b)
+    assert reloaded_a is not None
+    assert reloaded_b is not None
+    assert reloaded_a.scope_key.slug == entry_a["scope_id"]
+    assert reloaded_b.scope_key.slug == entry_b["scope_id"]
+
+
+async def test_legacy_session_loads_with_safe_scope_defaults(tmp_path: Path) -> None:
+    path = tmp_path / "sessions.json"
+    path.write_text(
+        json.dumps(
+            {
+                "tg:10": {
+                    "transport": "tg",
+                    "chat_id": 10,
+                    "provider": "codex",
+                    "model": "gpt-5.5",
+                    "provider_sessions": {"codex": {"session_id": "thread-legacy"}},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    mgr = _make_manager(tmp_path)
+
+    session = await mgr.get_active(SessionKey(chat_id=10))
+
+    assert session is not None
+    assert session.repo_id == ""
+    assert session.repo_path is None
+    assert session.scope_id == session.scope_key.slug
+    assert session.scope_key.provider_session_id == "thread-legacy"
 
 
 # -- topic_name ---------------------------------------------------------------

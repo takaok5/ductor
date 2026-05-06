@@ -62,6 +62,12 @@ def test_agent_config_docker_defaults() -> None:
 def test_agent_config_execution_defaults() -> None:
     cfg = AgentConfig()
     assert cfg.execution.visible_terminal is False
+    assert cfg.execution.max_parallel_scopes == 2
+
+
+def test_agent_config_execution_allows_parallel_scope_override() -> None:
+    cfg = AgentConfig(execution=ExecutionConfig(max_parallel_scopes=4))
+    assert cfg.execution.max_parallel_scopes == 4
 
 
 def test_agent_config_rejects_invalid_types() -> None:
@@ -248,7 +254,7 @@ def test_memory_flush_accepts_zero_dedup_seconds() -> None:
 def test_memory_compaction_rejects_nonpositive_line_counts(field: str, value: int) -> None:
     """``trigger_lines`` / ``target_lines`` must be >= 1."""
     with pytest.raises(ValidationError, match=field):
-        MemoryCompactionConfig(**{field: value})
+        MemoryCompactionConfig.model_validate({field: value})
 
 
 def test_memory_compaction_rejects_negative_preserve_recency_days() -> None:

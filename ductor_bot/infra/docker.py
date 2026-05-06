@@ -326,8 +326,8 @@ class DockerManager:
         # container are owned by the host user, not root.
         # macOS and Windows Docker Desktop handle this transparently.
         if _needs_uid_mapping():
-            uid = os.getuid()
-            gid = os.getgid()
+            uid = getattr(os, "getuid", lambda: 1000)()
+            gid = getattr(os, "getgid", lambda: 1000)()
             cmd += ["--user", f"{uid}:{gid}"]
             # Explicit HOME so CLIs find their config dirs (~/.claude, ~/.codex,
             # ~/.gemini) even when the host UID has no passwd entry inside the

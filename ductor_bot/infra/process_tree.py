@@ -77,7 +77,8 @@ def force_kill_process_tree(pid: int) -> None:
 
     # Kill descendants before root to avoid reparenting survivors.
     targets = [*list_process_descendants(pid), pid]
-    _send_posix_signal(targets, signal.SIGKILL)
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    _send_posix_signal(targets, sigkill)
 
 
 def interrupt_process(pid: int) -> None:

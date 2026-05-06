@@ -13,6 +13,7 @@ from pathlib import Path
 from ductor_bot.config import AgentConfig, resolve_user_timezone
 from ductor_bot.infra.json_store import atomic_json_save, load_json
 from ductor_bot.session.key import SessionKey
+from ductor_bot.session.scope import ScopeKey
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,19 @@ def _as_optional_float(value: object) -> float | None:
         return None
 
 
+def _as_bool(value: object, *, default: bool = False) -> bool:
+    """Return a boolean from serialized JSON-ish values."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on", "si", "sì"}
+    return default
+
+
 @dataclass
 class ProviderSessionData:
     """Provider-local session state."""
@@ -96,9 +110,13 @@ class SessionData:
     model: str
     repo_name: str | None
     repo_path: str | None
+    repo_id: str
+    scope_id: str
     attached_label: str | None
     attached_pid: int | None
     attached_visible: bool
+    response_profile: str
+    auto_continue_enabled: bool
     created_at: str
     last_active: str
     provider_sessions: dict[str, ProviderSessionData] = field(default_factory=dict)
@@ -112,9 +130,13 @@ class SessionData:
         model = _as_str(raw.pop("model", "opus"), default="opus")
         repo_name = _as_optional_str(raw.pop("repo_name", None))
         repo_path = _as_optional_str(raw.pop("repo_path", None))
+        repo_id = _as_str(raw.pop("repo_id", repo_name or ""), default=repo_name or "")
+        scope_id = _as_str(raw.pop("scope_id", ""), default="")
         attached_label = _as_optional_str(raw.pop("attached_label", None))
         attached_pid = _as_optional_int(raw.pop("attached_pid", None))
         attached_visible = bool(raw.pop("attached_visible", False))
+        response_profile = _as_str(raw.pop("response_profile", ""), default="").strip().lower()
+        auto_continue_enabled = _as_bool(raw.pop("auto_continue_enabled", False))
         created_at = _as_str(raw.pop("created_at", ""), default="")
         last_active = _as_str(raw.pop("last_active", ""), default="")
         provider_sessions = _as_mapping(raw.pop("provider_sessions", None))
@@ -133,9 +155,13 @@ class SessionData:
         self.model = model
         self.repo_name = repo_name
         self.repo_path = repo_path
+        self.repo_id = repo_id
+        self.scope_id = scope_id
         self.attached_label = attached_label
         self.attached_pid = attached_pid
         self.attached_visible = attached_visible
+        self.response_profile = response_profile
+        self.auto_continue_enabled = auto_continue_enabled
 
         now = datetime.now(UTC).isoformat()
         self.created_at = created_at or now
@@ -153,6 +179,7 @@ class SessionData:
                 total_tokens=total_tokens or 0,
             )
         self.provider_sessions = migrated
+        self.refresh_scope_metadata()
 
         if raw:
             logger.warning("SessionData: unknown keys ignored: %s", list(raw.keys()))
@@ -165,6 +192,17 @@ class SessionData:
             chat_id=self.chat_id,
             topic_id=self.topic_id,
         )
+
+    @property
+    def scope_key(self) -> ScopeKey:
+        """Canonical multi-session scope for this session."""
+        return ScopeKey.from_session_data(self)
+
+    def refresh_scope_metadata(self) -> None:
+        """Refresh persisted scope metadata after repo/session changes."""
+        if not self.repo_id and self.repo_name:
+            self.repo_id = self.repo_name
+        self.scope_id = self.scope_key.slug
 
     @property
     def session_id(self) -> str:
@@ -392,9 +430,12 @@ class SessionManager:
             topic_name=existing.topic_name if existing is not None else None,
             repo_name=existing.repo_name if existing is not None else None,
             repo_path=existing.repo_path if existing is not None else None,
+            repo_id=existing.repo_id if existing is not None else "",
             attached_label=None,
             attached_pid=None,
             attached_visible=False,
+            response_profile=existing.response_profile if existing is not None else "",
+            auto_continue_enabled=existing.auto_continue_enabled if existing is not None else False,
             provider_sessions={},
         )
         sessions[key.storage_key] = new
@@ -425,6 +466,8 @@ class SessionManager:
                 attached_label=None,
                 attached_pid=None,
                 attached_visible=False,
+                response_profile="",
+                auto_continue_enabled=False,
                 provider_sessions={},
             )
         else:
@@ -465,9 +508,12 @@ class SessionManager:
                 current.model = session.model
                 current.repo_name = session.repo_name
                 current.repo_path = session.repo_path
+                current.repo_id = session.repo_id
+                current.scope_id = session.scope_id
                 current.attached_label = session.attached_label
                 current.attached_pid = session.attached_pid
                 current.attached_visible = session.attached_visible
+                current.auto_continue_enabled = session.auto_continue_enabled
                 if session.topic_name and not current.topic_name:
                     current.topic_name = session.topic_name
 
@@ -483,9 +529,14 @@ class SessionManager:
             session.model = current.model
             session.repo_name = current.repo_name
             session.repo_path = current.repo_path
+            session.repo_id = current.repo_id
+            session.scope_id = current.scope_id
+            session.response_profile = current.response_profile
+            session.auto_continue_enabled = current.auto_continue_enabled
             session.attached_label = current.attached_label
             session.attached_pid = current.attached_pid
             session.attached_visible = current.attached_visible
+            session.response_profile = current.response_profile
             session.last_active = current.last_active
             session.provider_sessions = self._clone_provider_sessions(current.provider_sessions)
             session.message_count = current.message_count
@@ -566,6 +617,8 @@ class SessionManager:
             session.model = current.model
             session.repo_name = current.repo_name
             session.repo_path = current.repo_path
+            session.repo_id = current.repo_id
+            session.scope_id = current.scope_id
 
     async def attach_session(  # noqa: PLR0913
         self,
@@ -596,9 +649,11 @@ class SessionManager:
                 model=model,
                 repo_name=repo_name,
                 repo_path=repo_path,
+                repo_id=repo_name or "",
                 attached_label=label,
                 attached_pid=pid,
                 attached_visible=visible,
+                response_profile="",
                 provider_sessions={},
             )
         else:
@@ -606,6 +661,7 @@ class SessionManager:
             current.model = model
             current.repo_name = repo_name
             current.repo_path = repo_path
+            current.repo_id = repo_name or ""
             current.attached_label = label
             current.attached_pid = pid
             current.attached_visible = visible
@@ -648,15 +704,73 @@ class SessionManager:
                 model=self._config.model,
                 repo_name=repo_name,
                 repo_path=repo_path,
+                repo_id=repo_name,
+                response_profile="",
+                auto_continue_enabled=False,
                 provider_sessions={},
             )
         else:
             current.repo_name = repo_name
             current.repo_path = repo_path
+            current.repo_id = repo_name
             self._apply_topic_name(current)
         sessions[skey] = current
         await self._save(sessions)
         logger.info("Session repo selected repo=%s path=%s", repo_name, repo_path)
+        return current
+
+    async def set_response_profile(self, key: SessionKey, profile_id: str) -> SessionData:
+        """Persist the response profile for a chat/topic."""
+        sessions = await self._load()
+        skey = key.storage_key
+        current = sessions.get(skey)
+        if current is None:
+            current = SessionData(
+                chat_id=key.chat_id,
+                transport=key.transport,
+                topic_id=key.topic_id,
+                topic_name=self._topic_name_resolver(key.chat_id, key.topic_id)
+                if key.topic_id is not None and self._topic_name_resolver is not None
+                else None,
+                provider=self._config.provider,
+                model=self._config.model,
+                response_profile=profile_id,
+                auto_continue_enabled=False,
+                provider_sessions={},
+            )
+        else:
+            current.response_profile = profile_id
+            self._apply_topic_name(current)
+        sessions[skey] = current
+        await self._save(sessions)
+        logger.info("Session response profile set profile=%s", profile_id or "default")
+        return current
+
+    async def set_auto_continue(self, key: SessionKey, enabled: bool) -> SessionData:
+        """Persist Auto continua for a chat/topic."""
+        sessions = await self._load()
+        skey = key.storage_key
+        current = sessions.get(skey)
+        if current is None:
+            current = SessionData(
+                chat_id=key.chat_id,
+                transport=key.transport,
+                topic_id=key.topic_id,
+                topic_name=self._topic_name_resolver(key.chat_id, key.topic_id)
+                if key.topic_id is not None and self._topic_name_resolver is not None
+                else None,
+                provider=self._config.provider,
+                model=self._config.model,
+                response_profile="",
+                auto_continue_enabled=enabled,
+                provider_sessions={},
+            )
+        else:
+            current.auto_continue_enabled = enabled
+            self._apply_topic_name(current)
+        sessions[skey] = current
+        await self._save(sessions)
+        logger.info("Session auto continua set enabled=%s", enabled)
         return current
 
     def _raw_entry_missing_model(self, storage_key: str) -> bool:
@@ -758,6 +872,8 @@ class SessionManager:
         """Atomically write sessions to JSON file."""
 
         def _write() -> None:
+            for session in sessions.values():
+                session.refresh_scope_metadata()
             atomic_json_save(self._path, {k: asdict(v) for k, v in sessions.items()})
 
         await asyncio.to_thread(_write)
