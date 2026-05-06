@@ -40,6 +40,10 @@ class TestTaskEntry:
         assert entry.name == ""
         assert entry.status == "running"
         assert entry.question_count == 0
+        assert entry.scope_id == ""
+        assert entry.repo_path == ""
+        assert entry.repo_id == ""
+        assert entry.provider_session_id == ""
 
     def test_to_dict_includes_original_prompt(self) -> None:
         """#90: original_prompt MUST be persisted so it survives bot restarts.
@@ -128,6 +132,34 @@ class TestTaskSubmit:
         assert sub.name == ""
         assert sub.provider_override == ""
         assert sub.thinking_override == ""
+        assert sub.scope_id == ""
+        assert sub.repo_path == ""
+        assert sub.repo_id == ""
+        assert sub.provider_session_id == ""
+
+    def test_scope_fields_round_trip_to_entry_dict(self) -> None:
+        entry = TaskEntry(
+            task_id="scoped",
+            chat_id=1,
+            parent_agent="main",
+            name="Scoped Task",
+            prompt_preview="short",
+            provider="codex",
+            model="gpt-5.5",
+            status="running",
+            thread_id=22,
+            scope_id="tg:1:22:repo-a",
+            repo_path="C:/repos/a",
+            repo_id="repo-a",
+            provider_session_id="psid-a",
+        )
+
+        restored = TaskEntry.from_dict(entry.to_dict())
+
+        assert restored.scope_id == "tg:1:22:repo-a"
+        assert restored.repo_path == "C:/repos/a"
+        assert restored.repo_id == "repo-a"
+        assert restored.provider_session_id == "psid-a"
 
 
 class TestTaskResult:
@@ -146,6 +178,10 @@ class TestTaskResult:
         )
         assert result.status == "done"
         assert result.error == ""
+        assert result.scope_id == ""
+        assert result.repo_path == ""
+        assert result.repo_id == ""
+        assert result.provider_session_id == ""
 
     def test_thread_id_default(self) -> None:
         result = TaskResult(

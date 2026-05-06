@@ -47,6 +47,16 @@ def _make_cli_service(
     return cli
 
 
+def _response(result: str, session_id: str, num_turns: int = 3) -> MagicMock:
+    response = MagicMock()
+    response.result = result
+    response.session_id = session_id
+    response.is_error = False
+    response.timed_out = False
+    response.num_turns = num_turns
+    return response
+
+
 def _submit(prompt: str = "test", name: str = "Test Task") -> TaskSubmit:
     return TaskSubmit(
         chat_id=42,
@@ -161,6 +171,94 @@ class TestRunAndDeliver:
         assert len(delivered) == 1
         assert delivered[0].status == "failed"
         assert "rate limit" in delivered[0].error.lower()
+
+        await hub.shutdown()
+
+    async def test_delivers_scope_metadata_for_out_of_order_results(
+        self, registry: TaskRegistry, tmp_path: Path
+    ) -> None:
+        first_release = asyncio.Event()
+        second_release = asyncio.Event()
+
+        async def _execute(request: object) -> MagicMock:
+            if getattr(request, "prompt", "").startswith("first"):
+                await first_release.wait()
+                return _response("first output", "sess-a")
+            await second_release.wait()
+            return _response("second output", "sess-b")
+
+        cli = _make_cli_service()
+        cli.execute = AsyncMock(side_effect=_execute)
+        delivered: list[TaskResult] = []
+        hub = TaskHub(
+            registry,
+            MagicMock(workspace=tmp_path),
+            cli_service=cli,
+            config=_make_config(),
+        )
+        hub.set_result_handler("main", AsyncMock(side_effect=delivered.append))
+
+        first = _submit(prompt="first task", name="First")
+        first.thread_id = 101
+        first.scope_id = "tg:42:101:repo-a"
+        first.repo_path = "C:/repos/a"
+        first.repo_id = "repo-a"
+        first.provider_session_id = "provider-session-a"
+        second = _submit(prompt="second task", name="Second")
+        second.thread_id = 202
+        second.scope_id = "tg:42:202:repo-b"
+        second.repo_path = "C:/repos/b"
+        second.repo_id = "repo-b"
+        second.provider_session_id = "provider-session-b"
+
+        hub.submit(first)
+        hub.submit(second)
+        await asyncio.sleep(0)
+
+        second_release.set()
+        await asyncio.sleep(0.1)
+        assert [result.name for result in delivered] == ["Second"]
+        assert delivered[0].thread_id == 202
+        assert delivered[0].scope_id == "tg:42:202:repo-b"
+        assert delivered[0].repo_path == "C:/repos/b"
+        assert delivered[0].repo_id == "repo-b"
+        assert delivered[0].provider_session_id == "provider-session-b"
+
+        first_release.set()
+        await asyncio.sleep(0.1)
+        assert [result.name for result in delivered] == ["Second", "First"]
+        assert delivered[1].thread_id == 101
+        assert delivered[1].scope_id == "tg:42:101:repo-a"
+        assert delivered[1].repo_path == "C:/repos/a"
+        assert delivered[1].repo_id == "repo-a"
+        assert delivered[1].provider_session_id == "provider-session-a"
+
+        await hub.shutdown()
+
+    async def test_provider_only_task_persists_resolved_model(
+        self, registry: TaskRegistry, tmp_path: Path
+    ) -> None:
+        cli = _make_cli_service("done")
+        cli.resolve_provider = MagicMock(return_value=("codex", "gpt-5.5"))
+        delivered: list[TaskResult] = []
+        hub = TaskHub(
+            registry,
+            MagicMock(workspace=tmp_path),
+            cli_service=cli,
+            config=_make_config(),
+        )
+        hub.set_result_handler("main", AsyncMock(side_effect=delivered.append))
+
+        submit = _submit()
+        submit.provider_override = "codex"
+        task_id = hub.submit(submit)
+        await asyncio.sleep(0.1)
+
+        entry = registry.get(task_id)
+        assert entry is not None
+        assert entry.provider == "codex"
+        assert entry.model == "gpt-5.5"
+        assert delivered[0].model == "gpt-5.5"
 
         await hub.shutdown()
 
@@ -511,11 +609,11 @@ class TestWaitingStatus:
 
 
 class TestResume:
-    def _hub(self, registry: TaskRegistry, tmp_path: Path, **cli_kw: str) -> TaskHub:
+    def _hub(self, registry: TaskRegistry, tmp_path: Path) -> TaskHub:
         hub = TaskHub(
             registry,
             MagicMock(workspace=tmp_path),
-            cli_service=_make_cli_service(**cli_kw),
+            cli_service=_make_cli_service(),
             config=_make_config(),
         )
         hub.set_result_handler("main", AsyncMock())

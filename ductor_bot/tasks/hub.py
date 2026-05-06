@@ -460,7 +460,7 @@ class TaskHub:
 
             # Pre-resolve effective provider/model so the entry is never empty
             eff_provider, eff_model = cli.resolve_provider(request)
-            if eff_provider and not entry.provider:
+            if eff_provider and (entry.provider != eff_provider or entry.model != eff_model):
                 self._registry.update_status(
                     entry.task_id, "running", provider=eff_provider, model=eff_model
                 )
@@ -522,8 +522,12 @@ class TaskHub:
                     task_folder=str(self._registry.task_folder(entry.task_id)),
                     original_prompt=entry.original_prompt,
                     thread_id=entry.thread_id,
+                    scope_id=entry.scope_id,
+                    repo_path=entry.repo_path,
+                    repo_id=entry.repo_id,
+                    provider_session_id=entry.provider_session_id,
                 )
-            )
+                )
 
         except asyncio.CancelledError:
             elapsed = time.monotonic() - t0
@@ -552,6 +556,10 @@ class TaskHub:
                         model=entry.model,
                         original_prompt=entry.original_prompt,
                         thread_id=entry.thread_id,
+                        scope_id=entry.scope_id,
+                        repo_path=entry.repo_path,
+                        repo_id=entry.repo_id,
+                        provider_session_id=entry.provider_session_id,
                     )
                 )
             raise
@@ -583,6 +591,10 @@ class TaskHub:
                         error=error_msg,
                         original_prompt=entry.original_prompt,
                         thread_id=entry.thread_id,
+                        scope_id=entry.scope_id,
+                        repo_path=entry.repo_path,
+                        repo_id=entry.repo_id,
+                        provider_session_id=entry.provider_session_id,
                     )
                 )
 

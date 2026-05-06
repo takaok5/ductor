@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -56,6 +57,26 @@ class TestCreate:
             tasks_dir=tmp_path / "tasks",
         )
         assert len(reg2.list_all()) == 2
+
+    def test_persists_scope_metadata(self, registry: TaskRegistry, tmp_path: Path) -> None:
+        submit = _submit(name="Scoped")
+        submit.scope_id = "tg:42:7:repo-a"
+        submit.repo_path = "C:/repos/a"
+        submit.repo_id = "repo-a"
+        submit.provider_session_id = "provider-session-a"
+
+        entry = registry.create(submit, "codex", "gpt-5.5")
+
+        reg2 = TaskRegistry(
+            registry_path=tmp_path / "tasks.json",
+            tasks_dir=tmp_path / "tasks",
+        )
+        restored = reg2.get(entry.task_id)
+        assert restored is not None
+        assert restored.scope_id == "tg:42:7:repo-a"
+        assert restored.repo_path == "C:/repos/a"
+        assert restored.repo_id == "repo-a"
+        assert restored.provider_session_id == "provider-session-a"
 
 
 class TestGet:
@@ -216,6 +237,21 @@ class TestLoadRecovery:
         assert loaded is not None
         assert loaded.status == "failed"
         assert "restarted" in loaded.error.lower()
+
+    def test_downgrade_stale_running_persists_to_json(
+        self, registry: TaskRegistry, tmp_path: Path
+    ) -> None:
+        entry = registry.create(_submit(), "claude", "opus")
+
+        TaskRegistry(
+            registry_path=tmp_path / "tasks.json",
+            tasks_dir=tmp_path / "tasks",
+        )
+
+        raw = json.loads((tmp_path / "tasks.json").read_text(encoding="utf-8"))
+        stored = next(task for task in raw["tasks"] if task["task_id"] == entry.task_id)
+        assert stored["status"] == "failed"
+        assert "restarted" in stored["error"].lower()
 
 
 class TestCleanupOrphans:

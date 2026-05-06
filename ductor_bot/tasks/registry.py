@@ -30,13 +30,16 @@ class TaskRegistry:
         self._path = registry_path
         self._tasks_dir = tasks_dir
         self._entries: dict[str, TaskEntry] = {}
-        self._load()
-        self._cleanup_orphans()
+        stale_entries_downgraded = self._load()
+        removed_orphans = self._cleanup_orphans()
+        if stale_entries_downgraded and not removed_orphans:
+            self._persist()
 
-    def _load(self) -> None:
+    def _load(self) -> bool:
         data = load_json(self._path)
         if data is None:
-            return
+            return False
+        stale_entries_downgraded = False
         for raw in data.get("tasks", []):
             try:
                 entry = TaskEntry.from_dict(raw)
@@ -47,7 +50,9 @@ class TaskRegistry:
                 entry.status = "failed"
                 entry.error = "Bot restarted while task was running"
                 logger.info("Downgraded stale running task %s to failed", entry.task_id)
+                stale_entries_downgraded = True
             self._entries[entry.task_id] = entry
+        return stale_entries_downgraded
 
     def cleanup_orphans(self) -> int:
         """Remove orphaned entries and folders so nothing is left dangling.
@@ -124,6 +129,10 @@ class TaskRegistry:
             tasks_dir=str(resolved_dir),
             thread_id=submit.thread_id,
             priority=normalise_priority(priority or submit.priority),
+            scope_id=submit.scope_id,
+            repo_path=submit.repo_path,
+            repo_id=submit.repo_id,
+            provider_session_id=submit.provider_session_id,
         )
         self._entries[task_id] = entry
 

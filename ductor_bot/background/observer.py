@@ -94,11 +94,16 @@ class BackgroundObserver:
             tasks = [t for t in tasks if t.chat_id == chat_id]
         return tasks
 
-    async def cancel_all(self, chat_id: int) -> int:
+    async def cancel_all(self, chat_id: int, *, topic_id: int | None = None) -> int:
         count = 0
         cancelled: list[asyncio.Task[None]] = []
         for task in list(self._tasks.values()):
-            if task.chat_id == chat_id and task.asyncio_task and not task.asyncio_task.done():
+            if (
+                task.chat_id == chat_id
+                and (topic_id is None or task.thread_id == topic_id)
+                and task.asyncio_task
+                and not task.asyncio_task.done()
+            ):
                 task.asyncio_task.cancel()
                 cancelled.append(task.asyncio_task)
                 count += 1

@@ -7,11 +7,12 @@ Each subfolder holds a task's metadata (TASKMEMORY.md, rule files).
 
 ## Managing tasks
 
-Use the tools in `tools/task_tools/`:
+Use the tools in `$DUCTOR_HOME/workspace/tools/task_tools/`.
+From Windows PowerShell, use `$env:DUCTOR_HOME\workspace\tools\task_tools\...`.
 
-- **Create**: `python3 tools/task_tools/create_task.py --name "..." "prompt"`
-- **List**: `python3 tools/task_tools/list_tasks.py`
-- **Cancel**: `python3 tools/task_tools/cancel_task.py TASK_ID`
-- **Resume**: `python3 tools/task_tools/resume_task.py TASK_ID "follow-up"`
+- **Create**: `python "$DUCTOR_HOME/workspace/tools/task_tools/create_task.py" --name "..." "prompt"`
+- **List**: `python "$DUCTOR_HOME/workspace/tools/task_tools/list_tasks.py"`
+- **Cancel**: `python "$DUCTOR_HOME/workspace/tools/task_tools/cancel_task.py" TASK_ID`
+- **Resume**: `python "$DUCTOR_HOME/workspace/tools/task_tools/resume_task.py" TASK_ID "follow-up"`
 
-See `tools/task_tools/CLAUDE/GEMINI/AGENTS.md` for full documentation.
+See `$DUCTOR_HOME/workspace/tools/task_tools/CLAUDE/GEMINI/AGENTS.md` for full documentation.

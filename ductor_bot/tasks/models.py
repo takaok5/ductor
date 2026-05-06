@@ -36,6 +36,10 @@ class TaskSubmit:
     model_override: str = ""
     thinking_override: str = ""
     priority: str = _DEFAULT_PRIORITY
+    scope_id: str = ""
+    repo_path: str = ""
+    repo_id: str = ""
+    provider_session_id: str = ""
 
 
 @dataclass(slots=True)
@@ -64,6 +68,10 @@ class TaskEntry:
     tasks_dir: str = ""  # Agent's tasks directory (for per-agent folder resolution)
     thread_id: int | None = None  # Forum topic ID (for routing results back to topic)
     priority: str = _DEFAULT_PRIORITY  # #79: interactive | background | batch
+    scope_id: str = ""
+    repo_path: str = ""
+    repo_id: str = ""
+    provider_session_id: str = ""
 
     def to_dict(self) -> dict[str, object]:
         d: dict[str, object] = {
@@ -92,6 +100,10 @@ class TaskEntry:
             "thinking": self.thinking,
             "tasks_dir": self.tasks_dir,
             "priority": self.priority,
+            "scope_id": self.scope_id,
+            "repo_path": self.repo_path,
+            "repo_id": self.repo_id,
+            "provider_session_id": self.provider_session_id,
         }
         if self.thread_id is not None:
             d["thread_id"] = self.thread_id
@@ -124,6 +136,10 @@ class TaskEntry:
             tasks_dir=d.get("tasks_dir", ""),
             thread_id=d.get("thread_id"),
             priority=normalise_priority(d.get("priority")),
+            scope_id=d.get("scope_id", ""),
+            repo_path=d.get("repo_path", ""),
+            repo_id=d.get("repo_id", ""),
+            provider_session_id=d.get("provider_session_id", ""),
         )
 
 
@@ -155,3 +171,7 @@ class TaskResult:
     task_folder: str = ""
     original_prompt: str = ""
     thread_id: int | None = None
+    scope_id: str = ""
+    repo_path: str = ""
+    repo_id: str = ""
+    provider_session_id: str = ""
