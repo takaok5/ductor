@@ -32,6 +32,7 @@ def _make_transport() -> tuple[TelegramTransport, MagicMock, AsyncMock]:
     bot.file_roots.return_value = [Path("/tmp/roots")]
     bot._orch.paths = MagicMock()
     bot._orch.named_sessions.update_after_response = MagicMock()
+    bot._maybe_auto_continue_after_run = AsyncMock()
     bot.broadcast = AsyncMock()
     transport = TelegramTransport(bot)
     send_mock = AsyncMock()
@@ -151,6 +152,28 @@ class TestHeartbeatDelivery:
 
 
 class TestWebhookCronBroadcast:
+    async def test_delivers_to_chat_topic_when_unicast(self) -> None:
+        transport, _, _ = _make_transport()
+        env = _env(
+            origin=Origin.WEBHOOK_CRON,
+            chat_id=10,
+            topic_id=33,
+            result_text="Deployed v3",
+            status="success",
+            metadata={"hook_title": "Deploy"},
+        )
+
+        with patch(
+            "ductor_bot.messenger.telegram.transport.send_rich", new_callable=AsyncMock
+        ) as mock_send:
+            await transport.deliver(env)
+
+        mock_send.assert_awaited_once()
+        assert mock_send.call_args[0][1] == 10
+        assert "WEBHOOK (CRON TASK)" in mock_send.call_args[0][2]
+        opts = mock_send.call_args[0][3]
+        assert opts.thread_id == 33
+
     async def test_broadcasts_with_text(self) -> None:
         transport, bot, _ = _make_transport()
         env = _env(
@@ -383,6 +406,46 @@ class TestTaskResultDelivery:
         assert "research" in note
         assert "completed" in note
         assert "claude/opus" in note
+
+    async def test_done_with_injection_triggers_auto_continue_from_injected_response(self) -> None:
+        from ductor_bot.session.key import SessionKey
+
+        transport, bot, _ = _make_transport()
+        injected_msg = MagicMock()
+        env = _env(
+            origin=Origin.TASK_RESULT,
+            chat_id=99,
+            topic_id=77,
+            status="done",
+            result_text="Integrated.\n\nSTATO: COMPLETATO - Task integrated.",
+            needs_injection=True,
+            elapsed_seconds=30.0,
+            provider="claude",
+            model="opus",
+            scope_id="tg-99-77-repo-a-thread-a-abc123",
+            repo_path="C:/repos/a",
+            repo_id="repo-a",
+            provider_session_id="thread-a",
+            metadata={"name": "research", "task_id": "t1"},
+        )
+
+        with patch(
+            "ductor_bot.messenger.telegram.transport.send_rich",
+            new_callable=AsyncMock,
+            side_effect=[MagicMock(), injected_msg],
+        ):
+            await transport.deliver(env)
+
+        bot._maybe_auto_continue_after_run.assert_awaited_once_with(
+            injected_msg,
+            SessionKey(chat_id=99, topic_id=77),
+            env.result_text,
+            thread_id=77,
+            expected_scope_id="tg-99-77-repo-a-thread-a-abc123",
+            expected_repo_path="C:/repos/a",
+            expected_repo_id="repo-a",
+            expected_provider_session_id="thread-a",
+        )
 
     async def test_failed(self) -> None:
         transport, _, _ = _make_transport()

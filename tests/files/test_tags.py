@@ -8,8 +8,12 @@ from unittest.mock import patch
 from ductor_bot.files.tags import (
     classify_mime,
     extract_file_paths,
+    extract_file_references,
     guess_mime,
     is_image_path,
+    is_local_file_reference,
+    normalize_file_reference_target,
+    path_from_file_reference,
     path_from_file_tag,
 )
 
@@ -26,6 +30,39 @@ class TestExtractFilePaths:
 
     def test_file_with_spaces(self) -> None:
         assert extract_file_paths("<file:/tmp/my file.txt>") == ["/tmp/my file.txt"]
+
+
+class TestExtractFileReferences:
+    def test_extracts_codex_markdown_local_links(self) -> None:
+        text = "Created [plan](<C:/FORMAZIONE_APP/docs/plan.md:12>)."
+
+        assert extract_file_references(text) == ["<C:/FORMAZIONE_APP/docs/plan.md:12>"]
+
+    def test_ignores_remote_markdown_links(self) -> None:
+        text = "See [docs](https://example.com/file.md)"
+
+        assert extract_file_references(text) == []
+
+    def test_deduplicates_file_tags_and_local_links(self) -> None:
+        text = "<file:C:/repo/a.md> and [a](<C:/repo/a.md:1>)"
+
+        assert extract_file_references(text) == ["C:/repo/a.md"]
+
+
+class TestLocalFileReference:
+    def test_normalizes_line_suffixes(self) -> None:
+        assert normalize_file_reference_target("<C:/repo/a.md:12:3>") == "C:/repo/a.md"
+
+    def test_detects_local_file_references(self) -> None:
+        assert is_local_file_reference("<C:/repo/a.md:12>") is True
+        assert is_local_file_reference("file:///C:/repo/a.md#L8") is True
+        assert is_local_file_reference("https://example.com/a.md") is False
+
+    def test_path_from_file_reference_strips_line_suffix(self) -> None:
+        with patch("ductor_bot.files.tags.is_windows", return_value=True):
+            path = path_from_file_reference("<C:/Users/alice/project/plan.md:42>")
+
+        assert str(path).replace("\\", "/") == "C:/Users/alice/project/plan.md"
 
 
 class TestIsImagePath:

@@ -13,13 +13,68 @@ import filetype as _filetype
 from ductor_bot.infra.platform import is_windows
 
 FILE_PATH_RE = re.compile(r"<file:([^>]+)>")
+MARKDOWN_LINK_TARGET_RE = re.compile(r"\[[^\]\n]+\]\(([^)\n]+)\)")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 _SVG_SUFFIXES = frozenset({".svg", ".svgz"})
+_RASTER_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"})
 
 
 def extract_file_paths(text: str) -> list[str]:
     """Return all ``<file:/path>`` references from *text*."""
     return FILE_PATH_RE.findall(text)
+
+
+def extract_file_references(text: str) -> list[str]:
+    """Return local file references from explicit tags and Markdown links.
+
+    Codex/OpenCode often renders local files as Markdown links like
+    ``[name](<C:/repo/file.md:12>)``. Those links are not reachable from a
+    phone, so Telegram senders need to detect and upload the local file too.
+    """
+    refs = list(extract_file_paths(text))
+    refs.extend(
+        target
+        for target in MARKDOWN_LINK_TARGET_RE.findall(text)
+        if is_local_file_reference(target)
+    )
+    return _dedupe_refs(refs)
+
+
+def is_local_file_reference(value: str) -> bool:
+    """Return True when *value* points to a local filesystem path."""
+    target = normalize_file_reference_target(value)
+    if not target:
+        return False
+    if target.startswith("file:"):
+        return True
+    normalized = target.replace("\\", "/")
+    return bool(
+        _WINDOWS_DRIVE_RE.match(target)
+        or normalized.startswith(("/", "~/"))
+    )
+
+
+def normalize_file_reference_target(value: str) -> str:
+    """Strip Markdown wrappers and source-location suffixes from a file target."""
+    target = value.strip()
+    if target.startswith("<") and target.endswith(">"):
+        target = target[1:-1].strip()
+    target = target.strip("'\"")
+    target = re.sub(r"#L\d+(?:-L?\d+)?$", "", target, flags=re.IGNORECASE)
+    while True:
+        match = re.search(r":\d+$", target)
+        if match is None:
+            return target
+        prefix = target[: match.start()]
+        if re.fullmatch(r"[A-Za-z]", prefix):
+            return target
+        target = prefix
+
+
+def path_from_file_reference(file_ref: str) -> Path:
+    """Convert a file tag or Markdown local-link target to a local path."""
+    return path_from_file_tag(normalize_file_reference_target(file_ref))
 
 
 def path_from_file_tag(file_tag: str) -> Path:
@@ -46,6 +101,18 @@ def path_from_file_tag(file_tag: str) -> Path:
     if is_windows():
         value = _normalize_windows_tag_path(value)
     return _resolve_container_path(Path(value))
+
+
+def _dedupe_refs(refs: list[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for ref in refs:
+        key = normalize_file_reference_target(ref).casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(ref)
+    return result
 
 
 def guess_mime(path: Path | str) -> str:
@@ -81,8 +148,11 @@ def is_image_path(path_str: str) -> bool:
     Uses extension-based detection only (no file access).  For content-based
     detection on files that exist on disk, use ``guess_mime`` instead.
     """
+    suffix = Path(path_str).suffix.lower()
     mime = mimetypes.guess_type(path_str)[0] or ""
-    return mime.startswith("image/") and Path(path_str).suffix.lower() not in _SVG_SUFFIXES
+    return (
+        mime.startswith("image/") or suffix in _RASTER_IMAGE_SUFFIXES
+    ) and suffix not in _SVG_SUFFIXES
 
 
 _DOCKER_MOUNT = "/ductor"

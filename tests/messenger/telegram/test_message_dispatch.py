@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from ductor_bot.cli.stream_events import UserInputOption, UserInputQuestion, UserInputRequestEvent
 from ductor_bot.messenger.telegram.message_dispatch import (
     _REACTION_DEFAULT,
     _REACTION_SYSTEM,
@@ -14,6 +15,7 @@ from ductor_bot.messenger.telegram.message_dispatch import (
     NonStreamingDispatch,
     ReactionTracker,
     StreamingDispatch,
+    _clear_user_input_notice_cache,
     run_non_streaming_message,
     run_streaming_message,
 )
@@ -41,6 +43,37 @@ def _emitted_emojis(bot: MagicMock) -> list[str | None]:
         else:
             out.append(reactions[0].emoji)
     return out
+
+
+class _MirrorProbe:
+    def __init__(self) -> None:
+        self.finished = False
+        self.calls: list[tuple[str, str]] = []
+
+    def begin(self) -> None:
+        self.calls.append(("begin", ""))
+
+    def append_text(self, text: str) -> None:
+        self.calls.append(("text", text))
+
+    def mark_tool(self, tool_name: str) -> None:
+        self.calls.append(("tool", tool_name))
+
+    def mark_system(self, status: str) -> None:
+        self.calls.append(("system", status))
+
+    def mark_reasoning(self, delta: str) -> None:
+        self.calls.append(("reasoning", delta))
+
+    def mark_waiting_for_input(self) -> None:
+        self.calls.append(("input", ""))
+
+    def complete(self, final_text: str) -> None:
+        self.finished = True
+        self.calls.append(("complete", final_text))
+
+    def cancel(self) -> None:
+        self.calls.append(("cancel", ""))
 
 
 async def test_reaction_tracker_disabled_is_noop() -> None:
@@ -161,6 +194,44 @@ async def test_non_streaming_reacts_on_trigger_message_not_reply_to() -> None:
         )
 
 
+async def test_non_streaming_labels_provider_response() -> None:
+    bot = _make_bot()
+    trigger = MagicMock()
+    trigger.message_id = 778
+
+    orch = MagicMock()
+    orch.config.provider = "codex"
+    orch.handle_message = AsyncMock(return_value=OrchestratorResult(text="Fatto"))
+
+    dispatch = NonStreamingDispatch(
+        bot=bot,
+        orchestrator=orch,
+        key=SessionKey(chat_id=1),
+        text="hello",
+        allowed_roots=[Path("/tmp")],
+        message=trigger,
+        reply_to=trigger,
+    )
+
+    with (
+        patch(
+            "ductor_bot.messenger.telegram.message_dispatch.build_contextual_reply_keyboard",
+            new_callable=AsyncMock,
+            return_value=None,
+        ),
+        patch(
+            "ductor_bot.messenger.telegram.message_dispatch.send_rich",
+            new_callable=AsyncMock,
+        ) as send_rich_mock,
+        patch("ductor_bot.messenger.telegram.message_dispatch.TypingContext") as typing_ctx,
+    ):
+        typing_ctx.return_value.__aenter__ = AsyncMock()
+        typing_ctx.return_value.__aexit__ = AsyncMock()
+        await run_non_streaming_message(dispatch)
+
+    assert send_rich_mock.await_args.args[2] == "**Risposta Codex**\n\nFatto"
+
+
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-v"]))
 
@@ -182,6 +253,7 @@ async def test_streaming_reasoning_only_still_sends_final_answer() -> None:
     editor.finalize = AsyncMock()
 
     orch = MagicMock()
+    orch.config.provider = "codex"
 
     async def _handle_streaming(*_args, **kwargs):
         await kwargs["on_reasoning_delta"]("I am thinking through the patch")
@@ -225,8 +297,129 @@ async def test_streaming_reasoning_only_still_sends_final_answer() -> None:
 
     assert result == "Final answer delivered"
     send_rich_mock.assert_awaited_once()
-    assert send_rich_mock.await_args.args[2] == "Final answer delivered"
+    assert send_rich_mock.await_args.args[2] == "**Risposta Codex**\n\nFinal answer delivered"
     send_files_mock.assert_not_awaited()
+
+
+async def test_streaming_first_text_chunk_labels_provider_response() -> None:
+    from ductor_bot.config import StreamingConfig
+
+    bot = _make_bot()
+    message = MagicMock()
+    message.message_id = 56
+
+    editor = MagicMock()
+    editor.has_content = True
+    editor.append_text = AsyncMock()
+    editor.append_tool = AsyncMock()
+    editor.append_system = AsyncMock()
+    editor.finalize = AsyncMock()
+
+    orch = MagicMock()
+    orch.config.provider = "codex"
+
+    async def _handle_streaming(*_args, **kwargs):
+        await kwargs["on_text_delta"]("Prima riga")
+        return OrchestratorResult(text="Prima riga")
+
+    orch.handle_message_streaming = AsyncMock(side_effect=_handle_streaming)
+
+    dispatch = StreamingDispatch(
+        bot=bot,
+        orchestrator=orch,
+        message=message,
+        key=SessionKey(chat_id=1),
+        text="hello",
+        streaming_cfg=StreamingConfig(),
+        allowed_roots=[Path("/tmp")],
+    )
+
+    with (
+        patch(
+            "ductor_bot.messenger.telegram.message_dispatch.create_stream_editor",
+            return_value=editor,
+        ),
+        patch(
+            "ductor_bot.messenger.telegram.message_dispatch.send_rich",
+            new_callable=AsyncMock,
+        ) as send_rich_mock,
+        patch(
+            "ductor_bot.messenger.telegram.message_dispatch.send_files_from_text",
+            new_callable=AsyncMock,
+        ),
+        patch("ductor_bot.messenger.telegram.message_dispatch.TypingContext") as typing_ctx,
+    ):
+        typing_ctx.return_value.__aenter__ = AsyncMock()
+        typing_ctx.return_value.__aexit__ = AsyncMock()
+        await run_streaming_message(dispatch)
+
+    assert editor.append_text.await_args.args[0] == "**Risposta Codex**\n\nPrima riga"
+    send_rich_mock.assert_not_awaited()
+
+
+async def test_streaming_updates_lunel_stream_mirror() -> None:
+    from ductor_bot.config import StreamingConfig
+
+    bot = _make_bot()
+    message = MagicMock()
+    message.message_id = 57
+
+    editor = MagicMock()
+    editor.has_content = True
+    editor.append_text = AsyncMock()
+    editor.append_tool = AsyncMock()
+    editor.append_system = AsyncMock()
+    editor.finalize = AsyncMock()
+
+    mirror = _MirrorProbe()
+    orch = MagicMock()
+    orch.config.provider = "codex"
+
+    async def _handle_streaming(*_args, **kwargs):
+        await kwargs["on_text_delta"]("Prima riga")
+        await kwargs["on_tool_activity"]("Read")
+        return OrchestratorResult(text="Prima riga")
+
+    orch.handle_message_streaming = AsyncMock(side_effect=_handle_streaming)
+
+    dispatch = StreamingDispatch(
+        bot=bot,
+        orchestrator=orch,
+        message=message,
+        key=SessionKey(chat_id=1),
+        text="hello",
+        streaming_cfg=StreamingConfig(),
+        allowed_roots=[Path("/tmp")],
+    )
+
+    with (
+        patch(
+            "ductor_bot.messenger.telegram.message_dispatch.create_stream_editor",
+            return_value=editor,
+        ),
+        patch(
+            "ductor_bot.messenger.telegram.message_dispatch.create_stream_mirror",
+            return_value=mirror,
+        ),
+        patch(
+            "ductor_bot.messenger.telegram.message_dispatch.send_rich",
+            new_callable=AsyncMock,
+        ),
+        patch(
+            "ductor_bot.messenger.telegram.message_dispatch.send_files_from_text",
+            new_callable=AsyncMock,
+        ),
+        patch("ductor_bot.messenger.telegram.message_dispatch.TypingContext") as typing_ctx,
+    ):
+        typing_ctx.return_value.__aenter__ = AsyncMock()
+        typing_ctx.return_value.__aexit__ = AsyncMock()
+        await run_streaming_message(dispatch)
+
+    assert ("begin", "") in mirror.calls
+    assert ("text", "Prima riga") in mirror.calls
+    assert ("tool", "Read") in mirror.calls
+    assert ("complete", "Prima riga") in mirror.calls
+    assert ("cancel", "") not in mirror.calls
 
 
 async def test_streaming_tool_progress_can_be_disabled() -> None:
@@ -281,3 +474,169 @@ async def test_streaming_tool_progress_can_be_disabled() -> None:
         await run_streaming_message(dispatch)
 
     editor.append_tool.assert_not_awaited()
+
+
+async def test_streaming_renders_user_input_request() -> None:
+    from ductor_bot.config import StreamingConfig
+
+    _clear_user_input_notice_cache()
+    bot = _make_bot()
+    message = MagicMock()
+    message.message_id = 88
+
+    editor = MagicMock()
+    editor.has_content = False
+    editor.append_text = AsyncMock()
+    editor.append_tool = AsyncMock()
+    editor.append_system = AsyncMock()
+    editor.finalize = AsyncMock()
+
+    request_event = UserInputRequestEvent(
+        type="system",
+        subtype="user_input_request",
+        token="abc123",
+        request_id=51,
+        thread_id="th-input",
+        turn_id="turn-input",
+        item_id="item-input",
+        chat_id=1,
+        topic_id=None,
+        questions=[
+            UserInputQuestion(
+                id="q1",
+                header="Plan approval",
+                question="Approve this plan?",
+                options=[UserInputOption(label="Approve", description="Proceed")],
+            )
+        ],
+    )
+
+    orch = MagicMock()
+
+    async def _handle_streaming(*_args, **kwargs):
+        await kwargs["on_user_input_request"](request_event)
+        return OrchestratorResult(text="done", stream_fallback=True)
+
+    orch.handle_message_streaming = AsyncMock(side_effect=_handle_streaming)
+
+    dispatch = StreamingDispatch(
+        bot=bot,
+        orchestrator=orch,
+        message=message,
+        key=SessionKey(chat_id=1),
+        text="/plan draft",
+        streaming_cfg=StreamingConfig(),
+        allowed_roots=[Path("/tmp")],
+    )
+
+    with (
+        patch(
+            "ductor_bot.messenger.telegram.message_dispatch.create_stream_editor",
+            return_value=editor,
+        ),
+        patch(
+            "ductor_bot.messenger.telegram.message_dispatch.send_rich",
+            new_callable=AsyncMock,
+        ) as send_rich_mock,
+        patch(
+            "ductor_bot.messenger.telegram.message_dispatch.send_files_from_text",
+            new_callable=AsyncMock,
+        ),
+        patch("ductor_bot.messenger.telegram.message_dispatch.TypingContext") as typing_ctx,
+    ):
+        typing_ctx.return_value.__aenter__ = AsyncMock()
+        typing_ctx.return_value.__aexit__ = AsyncMock()
+        await run_streaming_message(dispatch)
+
+    request_call = send_rich_mock.await_args_list[0]
+    assert "Approve this plan?" in request_call.args[2]
+    markup = request_call.args[3].reply_markup
+    assert markup.inline_keyboard[0][0].callback_data == "cui:abc123:0:0"
+
+
+async def test_streaming_updates_duplicate_user_input_request_notice() -> None:
+    from ductor_bot.config import StreamingConfig
+
+    _clear_user_input_notice_cache()
+    bot = _make_bot()
+    bot.edit_message_text = AsyncMock()
+    message = MagicMock()
+    message.message_id = 88
+
+    editor = MagicMock()
+    editor.has_content = False
+    editor.append_text = AsyncMock()
+    editor.append_tool = AsyncMock()
+    editor.append_system = AsyncMock()
+    editor.finalize = AsyncMock()
+
+    def _request(token: str) -> UserInputRequestEvent:
+        return UserInputRequestEvent(
+            type="system",
+            subtype="user_input_request",
+            token=token,
+            request_id=51,
+            thread_id="th-input",
+            turn_id="turn-input",
+            item_id="item-input",
+            chat_id=1,
+            topic_id=None,
+            questions=[
+                UserInputQuestion(
+                    id="q1",
+                    header="Plan approval",
+                    question="Approve this plan?",
+                    options=[UserInputOption(label="Approve", description="Proceed")],
+                )
+            ],
+        )
+
+    orch = MagicMock()
+
+    async def _handle_streaming(*_args, **kwargs):
+        await kwargs["on_user_input_request"](_request("first"))
+        await kwargs["on_user_input_request"](_request("second"))
+        return OrchestratorResult(text="done", stream_fallback=True)
+
+    orch.handle_message_streaming = AsyncMock(side_effect=_handle_streaming)
+    sent_msg = MagicMock()
+    sent_msg.message_id = 123
+
+    dispatch = StreamingDispatch(
+        bot=bot,
+        orchestrator=orch,
+        message=message,
+        key=SessionKey(chat_id=1),
+        text="/plan draft",
+        streaming_cfg=StreamingConfig(),
+        allowed_roots=[Path("/tmp")],
+    )
+
+    with (
+        patch(
+            "ductor_bot.messenger.telegram.message_dispatch.create_stream_editor",
+            return_value=editor,
+        ),
+        patch(
+            "ductor_bot.messenger.telegram.message_dispatch.send_rich",
+            new_callable=AsyncMock,
+            return_value=sent_msg,
+        ) as send_rich_mock,
+        patch(
+            "ductor_bot.messenger.telegram.message_dispatch.send_files_from_text",
+            new_callable=AsyncMock,
+        ),
+        patch("ductor_bot.messenger.telegram.message_dispatch.TypingContext") as typing_ctx,
+    ):
+        typing_ctx.return_value.__aenter__ = AsyncMock()
+        typing_ctx.return_value.__aexit__ = AsyncMock()
+        await run_streaming_message(dispatch)
+
+    assert send_rich_mock.await_count == 2
+    request_call = send_rich_mock.await_args_list[0]
+    assert "Approve this plan?" in request_call.args[2]
+    bot.edit_message_text.assert_awaited_once()
+    assert bot.edit_message_text.call_args.kwargs["message_id"] == 123
+    markup = bot.edit_message_text.call_args.kwargs["reply_markup"]
+    assert markup.inline_keyboard[0][0].callback_data == "cui:second:0:0"
+    _clear_user_input_notice_cache()

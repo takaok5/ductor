@@ -3,21 +3,33 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramAPIError
+
 from ductor_bot.cli.coalescer import CoalesceConfig, StreamCoalescer
+from ductor_bot.cli.stream_events import UserInputRequestEvent
+from ductor_bot.messenger.telegram.formatting import markdown_to_telegram_html
+from ductor_bot.messenger.telegram.pending_input import (
+    build_user_input_request_markup,
+    build_user_input_request_text,
+)
 from ductor_bot.messenger.telegram.sender import (
     SendRichOpts,
     build_contextual_reply_keyboard,
     send_files_from_text,
     send_rich,
 )
+from ductor_bot.messenger.telegram.stream_mirror import create_stream_mirror
 from ductor_bot.messenger.telegram.streaming import StreamEditor, create_stream_editor
 from ductor_bot.messenger.telegram.typing import TypingContext
 from ductor_bot.orchestrator.registry import OrchestratorResult
 from ductor_bot.session.key import SessionKey
+from ductor_bot.text.response_format import fmt
 
 if TYPE_CHECKING:
     from aiogram import Bot
@@ -27,6 +39,53 @@ if TYPE_CHECKING:
     from ductor_bot.orchestrator.core import Orchestrator
 
 logger = logging.getLogger(__name__)
+
+@dataclass(slots=True)
+class _UserInputNotice:
+    message_id: int
+    updated_at: float
+
+
+_USER_INPUT_NOTICE_TTL_SECONDS = 900.0
+_USER_INPUT_NOTICE_CACHE: dict[tuple[int, int | None, str], _UserInputNotice] = {}
+
+
+def _provider_label(orchestrator: Orchestrator) -> str:
+    provider = getattr(getattr(orchestrator, "config", None), "provider", "")
+    if not isinstance(provider, str):
+        return "Risposta AI"
+    return {
+        "codex": "Risposta Codex",
+        "claude": "Risposta Claude",
+        "gemini": "Risposta Gemini",
+    }.get(provider.strip().lower(), "Risposta AI")
+
+
+def _provider_message_text(orchestrator: Orchestrator, text: str) -> str:
+    return fmt(f"**{_provider_label(orchestrator)}**", text)
+
+
+def _user_input_notice_fingerprint(event: UserInputRequestEvent) -> str:
+    parts: list[str] = []
+    for question in event.questions:
+        parts.extend((question.header.strip(), question.question.strip()))
+        for option in question.options:
+            parts.extend((option.label.strip(), option.description.strip()))
+    return "\n".join(part.casefold() for part in parts if part)
+
+
+def _clear_user_input_notice_cache() -> None:
+    _USER_INPUT_NOTICE_CACHE.clear()
+
+
+def _prune_user_input_notice_cache(now: float) -> None:
+    stale_keys = [
+        key
+        for key, notice in _USER_INPUT_NOTICE_CACHE.items()
+        if now - notice.updated_at > _USER_INPUT_NOTICE_TTL_SECONDS
+    ]
+    for key in stale_keys:
+        _USER_INPUT_NOTICE_CACHE.pop(key, None)
 
 
 # -- Emoji reaction status (#63) -------------------------------------------------
@@ -190,6 +249,58 @@ class StreamingDispatch:
     scene_config: SceneConfig | None = None
 
 
+async def _send_user_input_request_notice(
+    dispatch: StreamingDispatch,
+    event: UserInputRequestEvent,
+) -> None:
+    text = build_user_input_request_text(event)
+    markup = build_user_input_request_markup(event)
+    now = time.monotonic()
+    _prune_user_input_notice_cache(now)
+    cache_key = (
+        dispatch.key.chat_id,
+        dispatch.thread_id,
+        _user_input_notice_fingerprint(event),
+    )
+    notice = _USER_INPUT_NOTICE_CACHE.get(cache_key)
+    if notice is not None:
+        try:
+            await dispatch.bot.edit_message_text(
+                text=markdown_to_telegram_html(text),
+                chat_id=dispatch.key.chat_id,
+                message_id=notice.message_id,
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
+            )
+        except TelegramAPIError:
+            logger.debug("Failed to update duplicate user-input notice", exc_info=True)
+            _USER_INPUT_NOTICE_CACHE.pop(cache_key, None)
+        else:
+            notice.updated_at = now
+            return
+
+    msg = await send_rich(
+        dispatch.bot,
+        dispatch.key.chat_id,
+        text,
+        SendRichOpts(
+            reply_to_message_id=dispatch.message.message_id,
+            reply_markup=markup,
+            reply_keyboard=await build_contextual_reply_keyboard(
+                dispatch.orchestrator,
+                dispatch.key,
+            ),
+            thread_id=dispatch.thread_id,
+        ),
+    )
+    message_id = getattr(msg, "message_id", None)
+    if isinstance(message_id, int):
+        _USER_INPUT_NOTICE_CACHE[cache_key] = _UserInputNotice(
+            message_id=message_id,
+            updated_at=now,
+        )
+
+
 async def run_non_streaming_message(
     dispatch: NonStreamingDispatch,
 ) -> str:
@@ -220,7 +331,7 @@ async def run_non_streaming_message(
         await send_rich(
             dispatch.bot,
             dispatch.key.chat_id,
-            result.text,
+            _provider_message_text(dispatch.orchestrator, result.text),
             SendRichOpts(
                 reply_to_message_id=reply_id,
                 allowed_roots=dispatch.allowed_roots,
@@ -245,6 +356,14 @@ async def run_streaming_message(  # noqa: C901, PLR0915
         dispatch.message.message_id,
         enabled=_status_reaction_enabled(dispatch.scene_config),
     )
+    stream_mirror = create_stream_mirror(
+        dispatch.orchestrator,
+        dispatch.key,
+        input_message_id=dispatch.message.message_id,
+        prompt=dispatch.text,
+    )
+    if stream_mirror is not None:
+        stream_mirror.begin()
 
     reply_keyboard = await build_contextual_reply_keyboard(dispatch.orchestrator, dispatch.key)
     editor = create_stream_editor(
@@ -256,6 +375,7 @@ async def run_streaming_message(  # noqa: C901, PLR0915
         thread_id=dispatch.thread_id,
     )
     streamed_text_sent = False
+    provider_header_sent = False
 
     async def _flush_text_chunk(chunk: str) -> None:
         nonlocal streamed_text_sent
@@ -300,6 +420,12 @@ async def run_streaming_message(  # noqa: C901, PLR0915
     thinking_indicator_sent = False
 
     async def on_text(delta: str) -> None:
+        nonlocal provider_header_sent
+        if stream_mirror is not None:
+            stream_mirror.append_text(delta)
+        if delta.strip() and not provider_header_sent:
+            delta = f"**{_provider_label(dispatch.orchestrator)}**\n\n{delta}"
+            provider_header_sent = True
         await coalescer.feed(delta)
 
     async def on_tool(tool_name: str) -> None:
@@ -309,6 +435,8 @@ async def run_streaming_message(  # noqa: C901, PLR0915
             await reasoning_coalescer.flush(force=True)
         if dispatch.streaming_cfg.show_tool_progress:
             await editor.append_tool(tool_name)
+        if stream_mirror is not None:
+            stream_mirror.mark_tool(tool_name)
 
     async def on_system(status: str | None) -> None:
         system_map: dict[str, str] = {
@@ -331,6 +459,8 @@ async def run_streaming_message(  # noqa: C901, PLR0915
         if reasoning_coalescer is not None:
             await reasoning_coalescer.flush(force=True)
         await editor.append_system(label)
+        if stream_mirror is not None:
+            stream_mirror.mark_system(label)
 
     async def on_reasoning(delta: str) -> None:
         nonlocal thinking_indicator_sent
@@ -340,10 +470,22 @@ async def run_streaming_message(  # noqa: C901, PLR0915
         await coalescer.flush(force=True)
         if reasoning_coalescer is not None:
             await reasoning_coalescer.feed(delta)
+            if stream_mirror is not None:
+                stream_mirror.mark_reasoning(delta)
             return
         if dispatch.streaming_cfg.show_thinking_indicator and not thinking_indicator_sent:
             thinking_indicator_sent = True
             await on_system("thinking")
+
+    async def on_user_input_request(event: UserInputRequestEvent) -> None:
+        await tracker.set_system()
+        await coalescer.flush(force=True)
+        if reasoning_coalescer is not None:
+            await reasoning_coalescer.flush(force=True)
+        await editor.append_system("WAITING FOR INPUT")
+        if stream_mirror is not None:
+            stream_mirror.mark_waiting_for_input()
+        await _send_user_input_request_notice(dispatch, event)
 
     try:
         await tracker.set_thinking()
@@ -355,6 +497,7 @@ async def run_streaming_message(  # noqa: C901, PLR0915
                 on_tool_activity=on_tool,
                 on_system_status=on_system,
                 on_reasoning_delta=on_reasoning,
+                on_user_input_request=on_user_input_request,
             )
 
         await coalescer.flush(force=True)
@@ -367,6 +510,8 @@ async def run_streaming_message(  # noqa: C901, PLR0915
             await editor.append_text(footer)
             result.text += footer
         await editor.finalize(result.text)
+        if stream_mirror is not None:
+            stream_mirror.complete(result.text)
 
         logger.info(
             "Streaming flow completed fallback=%s content=%s",
@@ -378,7 +523,7 @@ async def run_streaming_message(  # noqa: C901, PLR0915
             await send_rich(
                 dispatch.bot,
                 dispatch.key.chat_id,
-                result.text,
+                _provider_message_text(dispatch.orchestrator, result.text),
                 SendRichOpts(
                     reply_to_message_id=dispatch.message.message_id,
                     allowed_roots=dispatch.allowed_roots,
@@ -400,4 +545,6 @@ async def run_streaming_message(  # noqa: C901, PLR0915
 
         return result.text
     finally:
+        if stream_mirror is not None and not stream_mirror.finished:
+            stream_mirror.cancel()
         await tracker.clear()

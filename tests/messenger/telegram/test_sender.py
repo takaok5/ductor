@@ -40,6 +40,47 @@ class TestSendRich:
         bot.send_message.assert_called_once()
         bot.send_document.assert_called_once()
 
+    async def test_send_rich_limits_automatic_file_fanout(self, tmp_path: Path) -> None:
+        from ductor_bot.messenger.telegram.sender import SendRichOpts, send_rich
+
+        files = []
+        for index in range(5):
+            file_path = tmp_path / f"report-{index}.txt"
+            file_path.write_text("content")
+            files.append(file_path)
+
+        bot = MagicMock()
+        bot.send_message = AsyncMock()
+        bot.send_document = AsyncMock()
+
+        tags = " ".join(f"<file:{file_path}>" for file_path in files)
+        await send_rich(bot, 1, f"Reports ready {tags}", SendRichOpts(allowed_roots=[tmp_path]))
+
+        assert bot.send_document.call_count == 3
+        assert bot.send_message.call_count == 2
+        assert "2 more not sent automatically" in bot.send_message.call_args.kwargs["text"]
+        assert "/files" in bot.send_message.call_args.kwargs["text"]
+
+    async def test_local_markdown_file_links_are_sent_as_attachments(self, tmp_path: Path) -> None:
+        from ductor_bot.messenger.telegram.sender import SendRichOpts, send_rich
+
+        plan = tmp_path / "frontend-plan.md"
+        plan.write_text("# Plan")
+
+        bot = MagicMock()
+        bot.send_message = AsyncMock()
+        bot.send_document = AsyncMock()
+
+        await send_rich(
+            bot,
+            1,
+            f"Created [plan](<{plan}:1>).",
+            SendRichOpts(allowed_roots=[tmp_path]),
+        )
+
+        bot.send_message.assert_called_once()
+        bot.send_document.assert_called_once()
+
     async def test_reply_to_first_chunk(self) -> None:
         from ductor_bot.messenger.telegram.sender import SendRichOpts, send_rich
 
@@ -189,10 +230,11 @@ class TestReplyKeyboard:
 
         assert [button.text for button in markup.keyboard[0]] == [
             "Control Panel",
-            "Active Runs",
-            "Files",
+            "Status",
         ]
-        assert [button.text for button in markup.keyboard[1]] == ["Terminal", "Help", "/stop_all"]
+        assert [button.text for button in markup.keyboard[1]] == ["Automation", "Commands"]
+        assert [button.text for button in markup.keyboard[2]] == ["Active Runs", "Files"]
+        assert [button.text for button in markup.keyboard[3]] == ["Repo", "Terminal"]
 
     def test_busy_keyboard_keeps_mobile_control_rows_stable(self) -> None:
         from ductor_bot.messenger.telegram.sender import (
@@ -204,11 +246,11 @@ class TestReplyKeyboard:
 
         assert [button.text for button in markup.keyboard[0]] == [
             "Control Panel",
-            "Active Runs",
             "/stop",
         ]
-        assert [button.text for button in markup.keyboard[1]] == ["Files", "Terminal", "Help"]
-        assert markup.keyboard[2][0].text == "/stop_all"
+        assert [button.text for button in markup.keyboard[1]] == ["Active Runs", "Files"]
+        assert [button.text for button in markup.keyboard[2]] == ["Automation", "Commands"]
+        assert [button.text for button in markup.keyboard[3]] == ["Terminal", "/stop_all"]
 
     def test_detached_keyboard_is_minimal_and_stable(self) -> None:
         from ductor_bot.messenger.telegram.sender import build_main_reply_keyboard
@@ -217,15 +259,21 @@ class TestReplyKeyboard:
 
         assert [button.text for button in markup.keyboard[0]] == [
             "Control Panel",
-            "Active Runs",
-            "Files",
+            "Status",
         ]
-        assert [button.text for button in markup.keyboard[1]] == ["Terminal", "Help", "/stop_all"]
+        assert [button.text for button in markup.keyboard[1]] == ["Automation", "Commands"]
+        assert [button.text for button in markup.keyboard[2]] == ["Active Runs", "Files"]
+        assert [button.text for button in markup.keyboard[3]] == ["Repo", "Terminal"]
 
     def test_resolves_only_static_mobile_keyboard_labels(self) -> None:
         from ductor_bot.messenger.telegram.sender import resolve_main_reply_keyboard_command
 
         assert resolve_main_reply_keyboard_command("Control Panel") == "/control"
+        assert resolve_main_reply_keyboard_command("Commands") == "/commands"
+        assert resolve_main_reply_keyboard_command("Automation") == "/automation"
+        assert resolve_main_reply_keyboard_command("Status") == "/status"
+        assert resolve_main_reply_keyboard_command("Repo") == "/repo"
+        assert resolve_main_reply_keyboard_command("Help") == "/help"
         assert resolve_main_reply_keyboard_command("Files") == "/files"
         assert resolve_main_reply_keyboard_command("Terminal") == "/terminal"
         assert resolve_main_reply_keyboard_command("terminal") is None
@@ -245,12 +293,31 @@ class TestReplyKeyboard:
         from ductor_bot.messenger.telegram.sender import resolve_control_label_command
 
         assert resolve_control_label_command("Choose Repo") == "/repo"
+        assert resolve_control_label_command("Commands") == "/commands"
+        assert resolve_control_label_command("Automation") == "/automation"
+        assert resolve_control_label_command("Command Palette") == "/commands"
         assert resolve_control_label_command("choose repo") == "/repo"
         assert resolve_control_label_command("Repo") == "/repo"
         assert resolve_control_label_command("Status") == "/status"
+        assert resolve_control_label_command("Imposta automazioni") == "/automation"
+        assert resolve_control_label_command("Auto continua ON") == "/automation"
+        assert resolve_control_label_command("Auto continua OFF") == "/automation"
+        assert resolve_control_label_command("Avvia lavoro ora") == "/automation"
+        assert resolve_control_label_command("Ripeti ogni N min") == "/automation"
+        assert resolve_control_label_command("Webhook -> messaggio in chat") == "/automation"
+        assert resolve_control_label_command("Vedi lavori") == "/tasks"
+        assert resolve_control_label_command("Gestisci orari") == "/cron"
+        assert resolve_control_label_command("Set Auto-Prompts") == "/automation"
+        assert resolve_control_label_command("Run Once in Background") == "/automation"
+        assert resolve_control_label_command("Repeat Every N Min") == "/automation"
+        assert resolve_control_label_command("Webhook -> Chat Prompt") == "/automation"
+        assert resolve_control_label_command("See Running Tasks") == "/tasks"
+        assert resolve_control_label_command("Manage Cron") == "/cron"
+        assert resolve_control_label_command("Task Status") == "/tasks"
         assert resolve_control_label_command("Session Tools") == "/session"
         assert resolve_control_label_command("repo") is None
         assert resolve_control_label_command("terminal") is None
+        assert resolve_control_label_command("automation") is None
 
     def test_session_actions_are_not_rendered_in_persistent_keyboard(self) -> None:
         from ductor_bot.messenger.telegram.sender import (
@@ -271,8 +338,7 @@ class TestReplyKeyboard:
 
         assert [button.text for button in markup.keyboard[0]] == [
             "Control Panel",
-            "Active Runs",
-            "Files",
+            "Status",
         ]
 
     async def test_contextual_keyboard_does_not_discover_session_actions(self) -> None:
@@ -325,8 +391,7 @@ class TestReplyKeyboard:
         discover.assert_not_awaited()
         assert [button.text for button in markup.keyboard[0]] == [
             "Control Panel",
-            "Active Runs",
-            "Files",
+            "Status",
         ]
 
     async def test_contextual_keyboard_keeps_one_action_per_session_id(self) -> None:
@@ -371,8 +436,7 @@ class TestReplyKeyboard:
 
         assert [button.text for button in markup.keyboard[0]] == [
             "Control Panel",
-            "Active Runs",
-            "Files",
+            "Status",
         ]
 
     async def test_contextual_keyboard_uses_config_model_without_active_session(self) -> None:
@@ -389,8 +453,7 @@ class TestReplyKeyboard:
 
         assert [button.text for button in markup.keyboard[0]] == [
             "Control Panel",
-            "Active Runs",
-            "Files",
+            "Status",
         ]
 
     async def test_contextual_keyboard_ignores_stale_session_action_label(self) -> None:
@@ -657,6 +720,40 @@ class TestSendFilesFromText:
         text = f"Here are files <file:{f1}> and <file:{f2}>"
         await send_files_from_text(bot, chat_id=1, text=text)
         assert bot.send_document.call_count == 2
+
+    async def test_sends_only_first_files_and_reports_overflow(self, tmp_path: Path) -> None:
+        from ductor_bot.messenger.telegram.sender import send_files_from_text
+
+        files = []
+        for index in range(5):
+            file_path = tmp_path / f"artifact-{index}.txt"
+            file_path.write_text("content")
+            files.append(file_path)
+
+        bot = MagicMock()
+        bot.send_document = AsyncMock()
+        bot.send_message = AsyncMock()
+
+        text = " ".join(f"<file:{file_path}>" for file_path in files)
+        await send_files_from_text(bot, chat_id=1, text=text, allowed_roots=[tmp_path])
+
+        assert bot.send_document.call_count == 3
+        bot.send_message.assert_called_once()
+        assert "2 more not sent automatically" in bot.send_message.call_args.kwargs["text"]
+        assert "/files" in bot.send_message.call_args.kwargs["text"]
+
+    async def test_sends_files_from_local_markdown_links(self, tmp_path: Path) -> None:
+        from ductor_bot.messenger.telegram.sender import send_files_from_text
+
+        plan = tmp_path / "plan.md"
+        plan.write_text("# Plan")
+
+        bot = MagicMock()
+        bot.send_document = AsyncMock()
+
+        await send_files_from_text(bot, chat_id=1, text=f"Created [plan](<{plan}:12>)")
+
+        bot.send_document.assert_called_once()
 
     async def test_no_tags_does_nothing(self) -> None:
         from ductor_bot.messenger.telegram.sender import send_files_from_text

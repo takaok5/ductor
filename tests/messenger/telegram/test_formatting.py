@@ -85,6 +85,14 @@ class TestMarkdownToTelegramHTML:
         result = markdown_to_telegram_html("[Click](https://example.com)")
         assert '<a href="https://example.com">Click</a>' in result
 
+    def test_local_file_link_is_not_rendered_as_unreachable_href(self) -> None:
+        from ductor_bot.messenger.telegram.formatting import markdown_to_telegram_html
+
+        result = markdown_to_telegram_html("Created [plan](<C:/repo/docs/plan.md:12>)")
+
+        assert "<a href=" not in result
+        assert "Created plan (C:/repo/docs/plan.md)" in result
+
     def test_blockquote(self) -> None:
         from ductor_bot.messenger.telegram.formatting import markdown_to_telegram_html
 
@@ -248,3 +256,13 @@ class TestSplitHTMLMessage:
         assert len(result) >= 3
         for chunk in result:
             assert len(chunk) <= 20
+
+    def test_oversized_paragraph_preserves_order(self) -> None:
+        from ductor_bot.messenger.telegram.formatting import split_html_message
+
+        text = f"{'A' * 120}\n\nTAIL"
+        result = split_html_message(text, max_len=50)
+
+        assert result[0] == "A" * 50
+        assert result[-1] == "TAIL"
+        assert "".join(result[:-1]) == "A" * 120

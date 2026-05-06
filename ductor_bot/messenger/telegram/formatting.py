@@ -10,12 +10,15 @@ from __future__ import annotations
 import html
 import re
 
+from ductor_bot.files.tags import is_local_file_reference, normalize_file_reference_target
 from ductor_bot.messenger.telegram.buttons import strip_button_syntax
+from ductor_bot.text.response_format import split_tool_label
 
 TELEGRAM_MSG_LIMIT = 4096
 """Maximum characters per Telegram message."""
 
 _SENTINEL = "\x00"
+_MARKDOWN_LINK_RE = re.compile(r"\[([^\]\n]+)\]\(([^)\n]+)\)")
 
 
 def _placeholder(kind: str, idx: int) -> str:
@@ -133,6 +136,7 @@ def markdown_to_telegram_html(text: str) -> str:
         return _placeholder("IC", idx)
 
     text = re.sub(r"`([^`\n]+)`", _save_inline_code, text)
+    text = _strip_local_file_link_targets(text)
     text = html.escape(text)
 
     text = re.sub(r"^#{1,6}\s+(.+)$", r"<b>\1</b>", text, flags=re.MULTILINE)
@@ -162,30 +166,55 @@ def markdown_to_telegram_html(text: str) -> str:
     return text
 
 
-def _accumulate_parts(
-    parts: list[str], separator: str, max_len: int
-) -> tuple[list[str], list[str]]:
-    """Accumulate text parts into chunks, splitting at *separator* boundaries."""
+def format_tool_indicator_html(tool_name: str, *, count: int = 1) -> str:
+    """Render a Telegram tool indicator, compacting long shell commands."""
+    display_name, detail = split_tool_label(tool_name)
+    suffix = f" x{count}" if count > 1 else ""
+    indicator = f"<b>[TOOL: {html.escape(display_name)}]{suffix}</b>"
+    if not detail:
+        return indicator
+    escaped_detail = html.escape(detail)
+    return f"{indicator}\n<blockquote expandable><code>{escaped_detail}</code></blockquote>"
+
+
+def _strip_local_file_link_targets(text: str) -> str:
+    """Render local file links as plain text instead of unreachable hrefs."""
+
+    def replace(match: re.Match[str]) -> str:
+        label = match.group(1)
+        target = match.group(2)
+        if not is_local_file_reference(target):
+            return match.group(0)
+        return f"{label} ({normalize_file_reference_target(target)})"
+
+    return _MARKDOWN_LINK_RE.sub(replace, text)
+
+
+def _hard_split(text: str, max_len: int) -> list[str]:
+    return [text[offset : offset + max_len] for offset in range(0, len(text), max_len)]
+
+
+def _split_oversized_paragraph(text: str, max_len: int) -> list[str]:
+    """Split one oversized paragraph while preserving line order."""
     chunks: list[str] = []
     current = ""
-    oversized: list[str] = []
 
-    for part in parts:
-        candidate = f"{current}{separator}{part}" if current else part
+    for line in text.split("\n"):
+        candidate = f"{current}\n{line}" if current else line
         if len(candidate) <= max_len:
             current = candidate
             continue
         if current:
             chunks.append(current)
             current = ""
-        if len(part) <= max_len:
-            current = part
+        if len(line) <= max_len:
+            current = line
         else:
-            oversized.append(part)
+            chunks.extend(_hard_split(line, max_len))
 
     if current:
         chunks.append(current)
-    return chunks, oversized
+    return chunks
 
 
 def split_html_message(text: str, max_len: int = TELEGRAM_MSG_LIMIT) -> list[str]:
@@ -197,13 +226,23 @@ def split_html_message(text: str, max_len: int = TELEGRAM_MSG_LIMIT) -> list[str
     if len(text) <= max_len:
         return [text]
 
-    chunks, oversized = _accumulate_parts(text.split("\n\n"), "\n\n", max_len)
+    chunks: list[str] = []
+    current = ""
 
-    for para in oversized:
-        line_chunks, huge_lines = _accumulate_parts(para.split("\n"), "\n", max_len)
-        chunks.extend(line_chunks)
-        for big in huge_lines:
-            for offset in range(0, len(big), max_len):
-                chunks.append(big[offset : offset + max_len])
+    for para in text.split("\n\n"):
+        candidate = f"{current}\n\n{para}" if current else para
+        if len(candidate) <= max_len:
+            current = candidate
+            continue
+        if current:
+            chunks.append(current)
+            current = ""
+        if len(para) <= max_len:
+            current = para
+        else:
+            chunks.extend(_split_oversized_paragraph(para, max_len))
+
+    if current:
+        chunks.append(current)
 
     return chunks

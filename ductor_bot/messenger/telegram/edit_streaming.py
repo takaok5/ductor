@@ -19,6 +19,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from ductor_bot.messenger.telegram.buttons import extract_buttons
 from ductor_bot.messenger.telegram.formatting import (
     TELEGRAM_MSG_LIMIT,
+    format_tool_indicator_html,
     markdown_to_telegram_html,
     split_html_message,
 )
@@ -71,7 +72,7 @@ class _ToolTracker:
             if entry.style == "system":
                 parts.append(f"<i>[{escaped}]{suffix}</i>")
             else:
-                parts.append(f"<b>[TOOL: {escaped}]{suffix}</b>")
+                parts.append(format_tool_indicator_html(entry.name, count=entry.count))
         return "\n".join(parts)
 
     @property
@@ -145,7 +146,7 @@ class EditStreamEditor:
         """Record a tool event (collapsed with consecutive duplicates)."""
         tool_name = normalize_tool_name(tool_name)
         if self._s.fallen_back:
-            indicator = f"<b>[TOOL: {html.escape(tool_name)}]</b>"
+            indicator = format_tool_indicator_html(tool_name)
             await self._send_new(indicator)
             return
         # Transition text -> tool: seal the text block
@@ -283,19 +284,29 @@ class EditStreamEditor:
         else:
             await self._create_message(chunks[0])
 
-        # Seal: reset state for continuation in a new message
-        logger.debug("Message sealed, starting new segment")
-        self._s.active_msg = None
-        self._s.sealed_segment_idx = len(self._s.segments)
+        logger.debug("Message sealed, continuing across %d segment(s)", len(chunks) - 1)
+        for chunk in chunks[1:]:
+            self._s.active_msg = None
+            await self._create_message(chunk)
 
-        remaining = "\n\n".join(chunks[1:])
-        if remaining.strip():
-            await self._create_message(remaining)
+        self._reset_active_content(chunks[-1])
         self._s.last_edit_time = asyncio.get_event_loop().time()
+
+    def _reset_active_content(self, html_text: str) -> None:
+        """Keep only the newest Telegram message content editable in memory."""
+        self._s.segments = [html_text]
+        self._s.raw_text_parts = []
+        self._s.tool_tracker = _ToolTracker()
+        self._s.indicator_indices.clear()
+        self._s.sealed_segment_idx = 0
 
     async def _create_message(self, text: str) -> None:
         """Send a new message (reply for the first one)."""
-        display = text[:TELEGRAM_MSG_LIMIT]
+        if len(text) > TELEGRAM_MSG_LIMIT:
+            for chunk in split_html_message(text, max_len=TELEGRAM_MSG_LIMIT):
+                await self._create_message(chunk)
+            return
+        display = text
         if not display.strip():
             return
         try:
@@ -320,23 +331,24 @@ class EditStreamEditor:
 
     async def _create_message_plain(self, text: str) -> None:
         """Fallback: send without HTML parse mode."""
-        try:
-            msg = await self._bot.send_message(
-                chat_id=self._chat_id,
-                text=text[:TELEGRAM_MSG_LIMIT],
-                parse_mode=None,
-                message_thread_id=self._thread_id,
-            )
-            self._s.active_msg = msg
-            self._s.messages_sent += 1
-        except TelegramBadRequest:
-            logger.exception("Failed to send even as plain text")
+        for chunk in split_html_message(text, max_len=TELEGRAM_MSG_LIMIT):
+            try:
+                msg = await self._bot.send_message(
+                    chat_id=self._chat_id,
+                    text=chunk,
+                    parse_mode=None,
+                    message_thread_id=self._thread_id,
+                )
+                self._s.active_msg = msg
+                self._s.messages_sent += 1
+            except TelegramBadRequest:
+                logger.exception("Failed to send even as plain text")
 
     async def _edit_message(self, text: str) -> None:
         """Edit the active Telegram message with error handling."""
         if self._s.active_msg is None:
             return
-        display = text[:TELEGRAM_MSG_LIMIT]
+        display = text
         try:
             await self._bot.edit_message_text(
                 text=display,
@@ -398,7 +410,7 @@ class EditStreamEditor:
     async def _send_new(self, formatted: str) -> None:
         """Fallback: send formatted content as new messages (append mode)."""
         for chunk in split_html_message(formatted):
-            display = chunk[:TELEGRAM_MSG_LIMIT]
+            display = chunk
             if not display.strip():
                 continue
             try:

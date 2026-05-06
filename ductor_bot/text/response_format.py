@@ -7,11 +7,26 @@ from ductor_bot.i18n import t
 SEP = "\u2500\u2500\u2500"
 
 _SHELL_TOOLS = frozenset({"bash", "powershell", "cmd", "sh", "zsh", "shell"})
+_DETAIL_PREFIXES = {
+    "shell:": "Shell",
+    "worker:": "Worker",
+}
 
 
 def normalize_tool_name(name: str) -> str:
     """Normalize shell-related tool names to 'Shell' for display."""
-    return "Shell" if name.lower() in _SHELL_TOOLS else name
+    stripped = name.strip()
+    return "Shell" if stripped.lower() in _SHELL_TOOLS else stripped
+
+
+def split_tool_label(name: str) -> tuple[str, str]:
+    """Return a compact display name plus optional hidden detail."""
+    stripped = name.strip()
+    lower = stripped.lower()
+    for prefix, display_name in _DETAIL_PREFIXES.items():
+        if lower.startswith(prefix):
+            return display_name, stripped[len(prefix) :].strip()
+    return normalize_tool_name(stripped), ""
 
 
 def fmt(*blocks: str) -> str:

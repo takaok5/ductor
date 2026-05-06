@@ -19,6 +19,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from ductor_bot.files.browser import list_directory
 from ductor_bot.i18n import t
+from ductor_bot.messenger.telegram.callback_data import encode_callback_data
 from ductor_bot.security.paths import is_path_safe
 from ductor_bot.text.response_format import SEP, fmt
 
@@ -100,7 +101,9 @@ def _build_view(paths: DuctorPaths, rel: str) -> tuple[str, InlineKeyboardMarkup
     row: list[InlineKeyboardButton] = []
     for d in dirs:
         child_rel = f"{rel}/{d}" if rel else d
-        row.append(InlineKeyboardButton(text=f"{d}/", callback_data=f"sf:{child_rel}"))
+        row.append(
+            InlineKeyboardButton(text=f"{d}/", callback_data=encode_callback_data(f"sf:{child_rel}"))
+        )
         if len(row) >= _MAX_BUTTONS_PER_ROW:
             rows.append(row)
             row = []
@@ -112,12 +115,22 @@ def _build_view(paths: DuctorPaths, rel: str) -> tuple[str, InlineKeyboardMarkup
         parent = str(Path(rel).parent)
         parent_cb = "sf:" if parent == "." else f"sf:{parent}"
         rows.append(
-            [InlineKeyboardButton(text=t("file_browser.btn_back"), callback_data=parent_cb)]
+            [
+                InlineKeyboardButton(
+                    text=t("file_browser.btn_back"),
+                    callback_data=encode_callback_data(parent_cb),
+                )
+            ]
         )
 
     # File request button
     rows.append(
-        [InlineKeyboardButton(text=t("file_browser.btn_request_files"), callback_data=f"sf!{rel}")]
+        [
+            InlineKeyboardButton(
+                text=t("file_browser.btn_request_files"),
+                callback_data=encode_callback_data(f"sf!{rel}"),
+            )
+        ]
     )
 
     return text, InlineKeyboardMarkup(inline_keyboard=rows)

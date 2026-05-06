@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from ductor_bot.bus.cron_sanitize import sanitize_cron_result_text
 from ductor_bot.bus.envelope import Envelope, Origin
 from ductor_bot.messenger.telegram.sender import SendRichOpts, send_rich
+from ductor_bot.session.key import SessionKey
 from ductor_bot.text.response_format import SEP, fmt
 
 if TYPE_CHECKING:
@@ -207,7 +208,19 @@ class TelegramTransport:
 
         # 2. Injected response (filled by bus injection for done/failed)
         if env.needs_injection and env.result_text:
-            await send_rich(self._bot.bot_instance, env.chat_id, env.result_text, opts)
+            result_message = await send_rich(self._bot.bot_instance, env.chat_id, env.result_text, opts)
+            if env.status == "done" and result_message is not None:
+                thread_id = env.topic_id if env.topic_id is not None else env.thread_id
+                await self._bot._maybe_auto_continue_after_run(
+                    result_message,
+                    SessionKey(chat_id=env.chat_id, topic_id=thread_id),
+                    env.result_text,
+                    thread_id=thread_id,
+                    expected_scope_id=env.scope_id,
+                    expected_repo_path=env.repo_path,
+                    expected_repo_id=env.repo_id,
+                    expected_provider_session_id=env.provider_session_id,
+                )
 
     async def _deliver_task_question(self, env: Envelope) -> None:
         """Deliver task question notification + injected agent response."""
@@ -280,6 +293,11 @@ class TelegramTransport:
                 SendRichOpts(allowed_roots=self._roots()),
             )
 
+    async def _deliver_webhook_cron(self, env: Envelope) -> None:
+        title = env.metadata.get("hook_title", "?")
+        text = _format_webhook_cron_text(title, env.result_text, env.status)
+        await send_rich(self._bot.bot_instance, env.chat_id, text, self._opts(env))
+
     # -- Origin handlers (broadcast) ----------------------------------------
 
     async def _broadcast_cron(self, env: Envelope) -> None:
@@ -299,10 +317,7 @@ class TelegramTransport:
 
     async def _broadcast_webhook_cron(self, env: Envelope) -> None:
         title = env.metadata.get("hook_title", "?")
-        if env.result_text:
-            text = f"**WEBHOOK (CRON TASK): {title}**\n\n{env.result_text}"
-        else:
-            text = f"**WEBHOOK (CRON TASK): {title}**\n\n_{env.status}_"
+        text = _format_webhook_cron_text(title, env.result_text, env.status)
         await self._bot.broadcast(text, SendRichOpts(allowed_roots=self._roots()))
 
 
@@ -320,9 +335,16 @@ _HANDLERS: dict[Origin, _Handler] = {
     Origin.TASK_RESULT: TelegramTransport._deliver_task_result,
     Origin.TASK_QUESTION: TelegramTransport._deliver_task_question,
     Origin.WEBHOOK_WAKE: TelegramTransport._deliver_webhook_wake,
+    Origin.WEBHOOK_CRON: TelegramTransport._deliver_webhook_cron,
 }
 
 _BROADCAST_HANDLERS: dict[Origin, _Handler] = {
     Origin.CRON: TelegramTransport._broadcast_cron,
     Origin.WEBHOOK_CRON: TelegramTransport._broadcast_webhook_cron,
 }
+
+
+def _format_webhook_cron_text(title: object, result_text: str, status: str) -> str:
+    if result_text:
+        return f"**WEBHOOK (CRON TASK): {title}**\n\n{result_text}"
+    return f"**WEBHOOK (CRON TASK): {title}**\n\n_{status}_"

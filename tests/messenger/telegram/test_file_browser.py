@@ -157,6 +157,25 @@ class TestDirectoryNavigation:
         assert len(back_buttons) == 1
         assert back_buttons[0].callback_data == "sf:workspace"
 
+    async def test_long_folder_callback_uses_indirection(self, paths: DuctorPaths) -> None:
+        from ductor_bot.messenger.telegram.callback_data import resolve_callback_data
+
+        long_name = "folder-" + "x" * 90
+        (paths.ductor_home / "workspace" / long_name).mkdir()
+
+        _, keyboard, _ = await handle_file_browser_callback(paths, "sf:workspace")
+
+        assert keyboard is not None
+        button = next(
+            btn
+            for row in keyboard.inline_keyboard
+            for btn in row
+            if btn.text == f"{long_name}/"
+        )
+        assert button.callback_data is not None
+        assert len(button.callback_data.encode("utf-8")) <= 64
+        assert resolve_callback_data(button.callback_data) == f"sf:workspace/{long_name}"
+
     async def test_excludes_pycache(self, paths: DuctorPaths) -> None:
         text, _, _ = await handle_file_browser_callback(paths, "sf:workspace")
 

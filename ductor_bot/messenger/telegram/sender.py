@@ -22,7 +22,13 @@ from aiogram.types import (
     ReplyParameters,
 )
 
-from ductor_bot.files.tags import FILE_PATH_RE, extract_file_paths, guess_mime, path_from_file_tag
+from ductor_bot.files.tags import (
+    FILE_PATH_RE,
+    extract_file_paths,  # re-exported for existing callers/tests
+    extract_file_references,
+    guess_mime,
+    path_from_file_reference,
+)
 from ductor_bot.messenger.send_opts import BaseSendOpts
 from ductor_bot.messenger.telegram.buttons import extract_buttons
 from ductor_bot.messenger.telegram.formatting import (
@@ -78,19 +84,34 @@ class ReplyKeyboardSessionAction:
 
 logger = logging.getLogger(__name__)
 
+__all__ = [
+    "SendRichOpts",
+    "build_main_reply_keyboard",
+    "extract_file_paths",
+    "send_file",
+    "send_files_from_text",
+    "send_rich",
+]
+
 _PHOTO_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"})
 _VIDEO_SUFFIXES = frozenset({".mp4"})
 _AUDIO_SUFFIXES = frozenset({".mp3", ".m4a"})
+_MAX_AUTO_FILE_ATTACHMENTS = 3
 _SESSION_SHORT_ID_RE = re.compile(r"^[0-9a-f]{4,32}$", re.IGNORECASE)
 _SESSION_ACTION_LABEL_PREFIX = "Action:"
 _SESSION_ACTION_CACHE: dict[tuple[int, int | None, str], str] = {}
 
 _STATIC_REPLY_KEYBOARD_COMMANDS: dict[str, str] = {
     "Control Panel": "/control",
+    "Status": "/status",
+    "Commands": "/commands",
+    "Automation": "/automation",
     "Active Runs": "/active",
     "Files": "/files",
+    "Repo": "/repo",
     "Terminal": "/terminal",
     "Help": "/help",
+    "/commands": "/commands",
     "/stop_all": "/stop_all",
     "/stop": "/stop",
 }
@@ -99,19 +120,49 @@ _INLINE_CONTROL_LABEL_COMMANDS: dict[str, str] = {
     "Activity": "/activity",
     "Attach": "/attach",
     "Attach Center": "/attach",
+    "Automation": "/automation",
+    "Automazioni": "/automation",
+    "Annulla": "/control",
+    "Annulla setup": "/control",
+    "Auto continua OFF": "/automation",
+    "Auto continua ON": "/automation",
+    "Avvia lavoro ora": "/automation",
     "Cancel": "/control",
     "Choose Repo": "/repo",
+    "Command Palette": "/commands",
+    "Commands": "/commands",
     "Confirm": "/control",
+    "Continua in sicurezza": "/control",
+    "Continua ora": "/control",
+    "Gestisci orari": "/cron",
+    "Imposta automazioni": "/automation",
+    "Lavori": "/tasks",
     "Model": "/model",
     "New Chat": "/new",
     "Open Windows": "/terminal",
+    "Programma a orario": "/automation",
     "Refresh": "/control",
     "Repo": "/repo",
+    "Ripeti ogni N min": "/automation",
+    "Repeat Every N Min": "/automation",
+    "Run at Time / Cron": "/automation",
+    "Run Once in Background": "/automation",
+    "See Running Tasks": "/tasks",
     "Session": "/session",
+    "Session Task": "/session",
+    "Session List": "/sessions",
     "Session Tools": "/session",
     "Sessions": "/sessions",
+    "Set Auto-Prompts": "/automation",
     "Show Diff": "/files",
     "Status": "/status",
+    "Task Status": "/tasks",
+    "Manage Cron": "/cron",
+    "Vedi lavori": "/tasks",
+    "Webhook -> Background Task": "/automation",
+    "Webhook -> Chat Prompt": "/automation",
+    "Webhook -> lavoro separato": "/automation",
+    "Webhook -> messaggio in chat": "/automation",
 }
 _CASELESS_CONTROL_LABEL_COMMANDS: dict[str, str] = {
     label.casefold(): command
@@ -132,13 +183,16 @@ def _keyboard_rows_for_state(
     state = state or ReplyKeyboardState()
     if state.busy:
         return (
-            (("Control Panel", "/control"), ("Active Runs", "/active"), ("/stop", "/stop")),
-            (("Files", "/files"), ("Terminal", "/terminal"), ("Help", "/help")),
-            (("/stop_all", "/stop_all"),),
+            (("Control Panel", "/control"), ("/stop", "/stop")),
+            (("Active Runs", "/active"), ("Files", "/files")),
+            (("Automation", "/automation"), ("Commands", "/commands")),
+            (("Terminal", "/terminal"), ("/stop_all", "/stop_all")),
         )
     return (
-        (("Control Panel", "/control"), ("Active Runs", "/active"), ("Files", "/files")),
-        (("Terminal", "/terminal"), ("Help", "/help"), ("/stop_all", "/stop_all")),
+        (("Control Panel", "/control"), ("Status", "/status")),
+        (("Automation", "/automation"), ("Commands", "/commands")),
+        (("Active Runs", "/active"), ("Files", "/files")),
+        (("Repo", "/repo"), ("Terminal", "/terminal")),
     )
 
 
@@ -393,14 +447,13 @@ async def send_files_from_text(
     Use after streaming, where text was already sent but file tags need
     separate handling.
     """
-    for fp in extract_file_paths(text):
-        await send_file(
-            bot,
-            chat_id,
-            path_from_file_tag(fp),
-            allowed_roots=allowed_roots,
-            thread_id=thread_id,
-        )
+    await _send_file_references(
+        bot,
+        chat_id,
+        extract_file_references(text),
+        allowed_roots=allowed_roots,
+        thread_id=thread_id,
+    )
 
 
 async def _send_text_chunks(  # noqa: PLR0913
@@ -482,16 +535,17 @@ async def send_rich(
     chat_id: int,
     text: str,
     opts: SendRichOpts | None = None,
-) -> None:
+) -> Message | None:
     """Parse <file:/path> tags, send text first, then files.
 
     When *opts.reply_markup* is provided it is used directly; otherwise buttons
     are extracted from ``[button:...]`` markers in the text.
     """
     o = opts or SendRichOpts()
-    file_paths = FILE_PATH_RE.findall(text)
+    file_paths = extract_file_references(text)
     clean_text = FILE_PATH_RE.sub("", text).strip()
     logger.debug("Sending rich text chars=%d files=%d", len(clean_text), len(file_paths))
+    last_msg: Message | None = None
 
     if o.reply_markup is None:
         clean_text, button_markup = extract_buttons(clean_text)
@@ -499,7 +553,7 @@ async def send_rich(
         clean_text = extract_buttons(clean_text)[0]
         button_markup = o.reply_markup
     if clean_text:
-        await _send_text_chunks(
+        last_msg = await _send_text_chunks(
             bot,
             chat_id,
             clean_text,
@@ -509,14 +563,45 @@ async def send_rich(
             thread_id=o.thread_id,
         )
 
-    for fp in file_paths:
+    await _send_file_references(
+        bot,
+        chat_id,
+        file_paths,
+        allowed_roots=o.allowed_roots,
+        thread_id=o.thread_id,
+    )
+    return last_msg
+
+
+async def _send_file_references(
+    bot: Bot,
+    chat_id: int,
+    file_refs: Sequence[str],
+    *,
+    allowed_roots: Sequence[Path] | None,
+    thread_id: int | None,
+) -> None:
+    for fp in file_refs[:_MAX_AUTO_FILE_ATTACHMENTS]:
         await send_file(
             bot,
             chat_id,
-            path_from_file_tag(fp),
-            allowed_roots=o.allowed_roots,
-            thread_id=o.thread_id,
+            path_from_file_reference(fp),
+            allowed_roots=allowed_roots,
+            thread_id=thread_id,
         )
+
+    overflow = len(file_refs) - _MAX_AUTO_FILE_ATTACHMENTS
+    if overflow <= 0:
+        return
+    await bot.send_message(
+        chat_id=chat_id,
+        text=(
+            f"Attached {_MAX_AUTO_FILE_ATTACHMENTS} of {len(file_refs)} referenced files. "
+            f"{overflow} more not sent automatically. Use /files to browse or request them."
+        ),
+        parse_mode=None,
+        message_thread_id=thread_id,
+    )
 
 
 async def send_file(

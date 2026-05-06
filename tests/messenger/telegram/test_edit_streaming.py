@@ -206,6 +206,19 @@ class TestEditStreamEditor:
         await editor.finalize("")
         assert editor.has_content is True
 
+    async def test_overflow_sends_all_chunks_without_truncating(self) -> None:
+        from ductor_bot.messenger.telegram.formatting import TELEGRAM_MSG_LIMIT
+
+        bot, editor = _make_editor()
+        text = "X" * (TELEGRAM_MSG_LIMIT * 2 + 137)
+
+        await editor.append_text(text)
+
+        sent_texts = [call.kwargs["text"] for call in bot.send_message.call_args_list]
+        assert len(sent_texts) == 3
+        assert all(len(sent) <= TELEGRAM_MSG_LIMIT for sent in sent_texts)
+        assert "".join(sent_texts) == text
+
     async def test_single_tool_no_count_suffix(self) -> None:
         bot, editor = _make_editor()
         await editor.append_tool("Read")
@@ -304,6 +317,17 @@ class TestToolTracker:
         result = tracker.render_html()
         assert "[TOOL: Shell]</b>" in result
         assert "x" not in result
+
+    def test_shell_command_detail_is_expandable(self) -> None:
+        from ductor_bot.messenger.telegram.edit_streaming import _ToolTracker
+
+        tracker = _ToolTracker()
+        tracker.add("Shell: git status --short")
+        result = tracker.render_html()
+        assert "[TOOL: Shell]</b>" in result
+        assert "<blockquote expandable>" in result
+        assert "<code>git status --short</code>" in result
+        assert "[TOOL: Shell: git" not in result
 
     def test_consecutive_same(self) -> None:
         from ductor_bot.messenger.telegram.edit_streaming import _ToolTracker

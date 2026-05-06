@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import html
 import logging
+import re
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from aiogram.enums import ParseMode
@@ -19,6 +20,7 @@ from aiogram.exceptions import TelegramBadRequest
 from ductor_bot.messenger.telegram.buttons import extract_buttons
 from ductor_bot.messenger.telegram.formatting import (
     TELEGRAM_MSG_LIMIT,
+    format_tool_indicator_html,
     markdown_to_telegram_html,
     split_html_message,
 )
@@ -85,12 +87,12 @@ class StreamEditor:
         formatted = markdown_to_telegram_html(text)
         chunks = split_html_message(formatted)
         for chunk in chunks:
-            await self._send(chunk, raw_fallback=text)
+            await self._send(chunk, raw_fallback=_plain_from_html(chunk))
 
     async def append_tool(self, tool_name: str) -> None:
         """Send a tool indicator as a new message."""
         tool_name = normalize_tool_name(tool_name)
-        indicator = f"<b>[TOOL: {html.escape(tool_name)}]</b>"
+        indicator = format_tool_indicator_html(tool_name)
         await self._send(indicator)
 
     async def append_system(self, text: str) -> None:
@@ -122,7 +124,11 @@ class StreamEditor:
         parse_mode: ParseMode | None = ParseMode.HTML,
     ) -> None:
         """Send a single message, using reply_to for the first one."""
-        display = text[:TELEGRAM_MSG_LIMIT]
+        if len(text) > TELEGRAM_MSG_LIMIT:
+            for chunk in split_html_message(text, max_len=TELEGRAM_MSG_LIMIT):
+                await self._send(chunk, raw_fallback=chunk, parse_mode=parse_mode)
+            return
+        display = text
         if not display.strip():
             return
 
@@ -146,10 +152,15 @@ class StreamEditor:
         except TelegramBadRequest:
             if parse_mode is not None:
                 logger.warning("HTML send failed, falling back to plain text")
-                fallback = (raw_fallback or text)[:TELEGRAM_MSG_LIMIT]
-                await self._send(fallback, parse_mode=None)
+                fallback = raw_fallback or html.unescape(re.sub(r"<[^>]+>", "", text))
+                for chunk in split_html_message(fallback, max_len=TELEGRAM_MSG_LIMIT):
+                    await self._send(chunk, parse_mode=None)
             else:
                 logger.exception("Failed to send stream chunk even as plain text")
+
+
+def _plain_from_html(text: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", text))
 
 
 def create_stream_editor(  # noqa: PLR0913
