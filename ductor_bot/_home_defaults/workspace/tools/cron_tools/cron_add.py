@@ -64,7 +64,7 @@ EXECUTION OVERRIDES (optional, override global config for this specific job):
 QUIET HOURS (optional, prevent jobs from running during specific hours):
   --quiet-start       Start of quiet hours (0-23, job WON'T run during this time)
   --quiet-end         End of quiet hours (0-23, exclusive)
-                      If omitted, uses global heartbeat.quiet_start/quiet_end from config.
+                      If omitted, no quiet-hour restriction is applied to this job.
                       Supports wrap-around: --quiet-start 21 --quiet-end 8 means 21:00-07:59.
                       Set both to same value to disable quiet hours for this job.
                       Example: --quiet-start 22 --quiet-end 7 (no execution 22:00-06:59)
@@ -235,7 +235,7 @@ def main() -> None:
         choices=range(24),
         metavar="HOUR",
         help="Start of quiet hours (0-23). Job won't run during quiet hours. "
-        "If omitted, uses global heartbeat.quiet_start from config.",
+        "If omitted, no quiet-hour restriction is applied.",
     )
     parser.add_argument(
         "--quiet-end",
@@ -243,7 +243,7 @@ def main() -> None:
         choices=range(24),
         metavar="HOUR",
         help="End of quiet hours (0-23, exclusive). "
-        "If omitted, uses global heartbeat.quiet_end from config.",
+        "If omitted, no quiet-hour restriction is applied.",
     )
     parser.add_argument(
         "--dependency",

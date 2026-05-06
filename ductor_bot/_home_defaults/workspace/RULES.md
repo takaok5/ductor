@@ -94,8 +94,10 @@ When it finishes, the result is delivered into this conversation.
 ### Creating a task
 
 ```bash
-python3 tools/task_tools/create_task.py --name "Flugsuche" "Suche Flüge nach Paris..."
+python "$DUCTOR_HOME/workspace/tools/task_tools/create_task.py" --name "Flugsuche" "Suche Flüge nach Paris..."
 ```
+
+On Windows PowerShell use `$env:DUCTOR_HOME\workspace\tools\task_tools\create_task.py`.
 
 Include ALL context — the task agent cannot see our conversation.
 Tell the user you delegated the work, then continue the conversation.
@@ -103,7 +105,7 @@ Tell the user you delegated the work, then continue the conversation.
 ### Stopping a task
 
 ```bash
-python3 tools/task_tools/cancel_task.py TASK_ID
+python "$DUCTOR_HOME/workspace/tools/task_tools/cancel_task.py" TASK_ID
 ```
 
 ### Resuming a completed task (keeping context)
@@ -112,7 +114,7 @@ When a task is done and you need more from it, **resume** instead of creating
 a new task. The agent still has its full context from the previous run.
 
 ```bash
-python3 tools/task_tools/resume_task.py TASK_ID "jetzt nur 2. Bundesliga Ergebnisse"
+python "$DUCTOR_HOME/workspace/tools/task_tools/resume_task.py" TASK_ID "jetzt nur 2. Bundesliga Ergebnisse"
 ```
 
 **When to resume vs. create new:**

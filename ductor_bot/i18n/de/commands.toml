@@ -1,16 +1,20 @@
 # Deutsche Bot-Command-Beschreibungen (≤22 Zeichen für Telegram).
 
 [bot]
+commands = "Befehle"
 control = "Control Panel"
+automation = "Automation center"
 files = "Geänderte Dateien"
 activity = "Aktivität"
 new = "Neuer Chat"
 stop = "Aktuelles + Wartende stoppen"
 interrupt = "Unterbrechen, Queue behalten"
 model = "Modell anzeigen/wechseln"
+response = "Response-Profil"
 attach = "Session anhängen"
 detach = "Session lösen"
 terminal = "Echtes Terminal"
+lunel = "Lunel verknüpfen"
 repo = "Repo anzeigen/wechseln"
 repos = "Repos auflisten"
 status = "Session-Info"

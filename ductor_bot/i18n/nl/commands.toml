@@ -1,16 +1,20 @@
 # Nederlandse botcommandobeschrijvingen (≤22 tekens voor Telegram).
 
 [bot]
+commands = "Commando's"
 control = "Controlepaneel"
+automation = "Automation center"
 files = "Gewijzigde bestanden"
 activity = "Activiteit"
 new = "Nieuw gesprek"
 stop = "Huidig + wachtrij stoppen"
 interrupt = "Onderbreken, wachtrij bewaren"
 model = "Model tonen/wisselen"
+response = "Antwoordprofiel"
 attach = "Sessie koppelen"
 detach = "Sessie losmaken"
 terminal = "Echte terminal openen"
+lunel = "Lunel koppelen"
 repo = "Repo tonen/wisselen"
 repos = "Repos tonen"
 status = "Sessie-info"

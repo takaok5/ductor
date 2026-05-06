@@ -43,8 +43,12 @@ def main() -> None:
 
     server_info = {
         "enabled": config.get("enabled", False),
+        "wake_enabled": config.get("wake_enabled", True),
+        "wake_max_per_hour": config.get("wake_max_per_hour", 6),
         "host": config.get("host", "127.0.0.1"),
         "port": config.get("port", 8742),
+        "rate_limit_per_minute": config.get("rate_limit_per_minute", 30),
+        "max_in_flight": config.get("max_in_flight", 3),
         "global_token_set": bool(config.get("token", "")),
     }
 

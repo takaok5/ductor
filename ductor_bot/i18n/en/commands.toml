@@ -1,16 +1,20 @@
 # Bot command descriptions (≤22 chars for Telegram mobile clients).
 
 [bot]
+commands = "Command palette"
 control = "Control panel"
+automation = "Automation center"
 files = "Changed files"
 activity = "Activity feed"
 new = "Start new chat"
 stop = "Stop current + queued msgs"
 interrupt = "Interrupt current, keep queue"
 model = "Show/switch model"
+response = "Response profile"
 attach = "Attach a session"
 detach = "Detach session"
 terminal = "Open real terminal"
+lunel = "Link Lunel"
 repo = "Show/switch repo"
 repos = "List repos"
 status = "Session info"

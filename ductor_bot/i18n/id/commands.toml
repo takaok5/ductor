@@ -1,16 +1,20 @@
 # Deskripsi perintah bot (maks 22 karakter untuk klien Telegram mobile).
 
 [bot]
+commands = "Daftar perintah"
 control = "Panel kontrol"
+automation = "Automation center"
 files = "File berubah"
 activity = "Aktivitas"
 new = "Mulai obrolan baru"
 stop = "Hentikan + kosongkan antrean"
 interrupt = "Interupsi + simpan"
 model = "Tampilkan/ganti model"
+response = "Profil respons"
 attach = "Sambungkan sesi"
 detach = "Lepas sesi"
 terminal = "Buka terminal asli"
+lunel = "Tautkan Lunel"
 repo = "Lihat/ganti repo"
 repos = "Daftar repo"
 status = "Info sesi"

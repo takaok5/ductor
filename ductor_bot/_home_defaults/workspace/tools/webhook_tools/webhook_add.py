@@ -52,7 +52,7 @@ EXECUTION OVERRIDES (optional, for mode "cron_task"):
 QUIET HOURS (optional, prevent hooks from running during specific hours):
   --quiet-start       Start of quiet hours (0-23, hook WON'T run during this time)
   --quiet-end         End of quiet hours (0-23, exclusive)
-                      If omitted, uses global heartbeat.quiet_start/quiet_end from config.
+                      If omitted, no quiet-hour restriction is applied to this hook.
                       Supports wrap-around: --quiet-start 21 --quiet-end 8 means 21:00-07:59.
                       Example: --quiet-start 22 --quiet-end 7 (no execution 22:00-06:59)
 
@@ -106,6 +106,10 @@ EXAMPLES:
       --name "email-notify" --title "Neue Emails" \\
       --description "Zapier pingt bei eingehenden Emails" \\
       --mode "wake" --prompt-template "Neue Email von {{from}}: {{subject}}"
+
+  # Wake mode resumes the main Telegram session only while config webhooks.wake_enabled=true.
+  # Set webhooks.wake_enabled=false as a kill switch; cron_task hooks still run.
+  # webhooks.wake_max_per_hour caps accepted wake resumes per chat.
 
   # HMAC mode: GitHub webhook
   python tools/webhook_tools/webhook_add.py \\
@@ -257,7 +261,7 @@ def main() -> None:
         choices=range(24),
         metavar="HOUR",
         help="Start of quiet hours (0-23). Hook won't run during quiet hours. "
-        "If omitted, uses global heartbeat.quiet_start from config.",
+        "If omitted, no quiet-hour restriction is applied.",
     )
     parser.add_argument(
         "--quiet-end",
@@ -265,7 +269,7 @@ def main() -> None:
         choices=range(24),
         metavar="HOUR",
         help="End of quiet hours (0-23, exclusive). "
-        "If omitted, uses global heartbeat.quiet_end from config.",
+        "If omitted, no quiet-hour restriction is applied.",
     )
     parser.add_argument(
         "--dependency",
