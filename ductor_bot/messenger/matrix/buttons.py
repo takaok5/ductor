@@ -14,6 +14,7 @@ import logging
 from dataclasses import dataclass
 
 from ductor_bot.messenger.matrix.formatting import BUTTON_RE as _BUTTON_RE
+from ductor_bot.messenger.telegram.buttons import answer_callback_data
 
 logger = logging.getLogger(__name__)
 
@@ -77,21 +78,20 @@ class ButtonTracker:
         Returns the modified text with buttons replaced by a numbered list.
         If no buttons are found, returns text unchanged.
 
-        Note: [button:] markers only carry labels, not callback_data.
-        These are tracked for text-input matching only (no reaction support).
+        Note: [button:] markers only carry labels, not selector callback IDs.
+        They are stored as ans:* callbacks so stale/unknown button data can fail closed.
         """
         buttons: list[str] = _BUTTON_RE.findall(text)
         if not buttons:
             return text
 
         cleaned = _BUTTON_RE.sub("", text).rstrip()
-        # [button:Label] markers from agent text carry only the
-        # display label.  Unlike selector buttons (which have
-        # separate IDs), here the label IS the callback_data —
-        # the label text is routed as the callback.
+        # [button:Label] markers from agent text carry only the display label.
+        # Mark them explicitly as answer callbacks; bare unknown data must not
+        # become provider prompts.
         self._active[room_id] = _PendingButtons(
             labels=buttons,
-            callback_data=buttons,
+            callback_data=[answer_callback_data(label) for label in buttons],
             event_id="",
         )
         numbered = "\n".join(

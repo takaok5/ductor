@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from ductor_bot.messenger.matrix.buttons import REACTION_DIGITS, ButtonTracker
+from ductor_bot.messenger.telegram.buttons import parse_answer_callback
 
 
 class TestButtonTracker:
@@ -23,13 +24,12 @@ class TestButtonTracker:
     def test_match_input_returns_callback_data(self) -> None:
         bt = ButtonTracker()
         bt.extract_and_format("!room:s", "Choose [button:Alpha] [button:Beta]")
-        # For [button:] markers, callback_data == label
-        assert bt.match_input("!room:s", "1") == "Alpha"
+        assert parse_answer_callback(bt.match_input("!room:s", "1") or "") == "Alpha"
 
     def test_match_input_second_option(self) -> None:
         bt = ButtonTracker()
         bt.extract_and_format("!room:s", "Choose [button:A] [button:B] [button:C]")
-        assert bt.match_input("!room:s", "3") == "C"
+        assert parse_answer_callback(bt.match_input("!room:s", "3") or "") == "C"
 
     def test_match_consumes_buttons(self) -> None:
         bt = ButtonTracker()
@@ -62,8 +62,8 @@ class TestButtonTracker:
         bt = ButtonTracker()
         bt.extract_and_format("!r1:s", "Q [button:X]")
         bt.extract_and_format("!r2:s", "Q [button:Y]")
-        assert bt.match_input("!r1:s", "1") == "X"
-        assert bt.match_input("!r2:s", "1") == "Y"
+        assert parse_answer_callback(bt.match_input("!r1:s", "1") or "") == "X"
+        assert parse_answer_callback(bt.match_input("!r2:s", "1") or "") == "Y"
 
 
 class TestRegisterButtons:

@@ -29,6 +29,7 @@ from ductor_bot.messenger.matrix.sender import send_rich as matrix_send_rich
 from ductor_bot.messenger.matrix.streaming import MatrixStreamEditor
 from ductor_bot.messenger.matrix.typing import MatrixTypingContext
 from ductor_bot.messenger.notifications import NotificationService
+from ductor_bot.messenger.telegram.buttons import parse_answer_callback
 from ductor_bot.session.key import SessionKey
 from ductor_bot.text.response_format import SEP, fmt
 
@@ -1006,6 +1007,14 @@ class MatrixBot:
         chat_id = self._id_map.room_to_int(room_id)
         key = SessionKey.matrix(chat_id)
 
+        answer = parse_answer_callback(callback_data)
+        if answer is not None:
+            async with self._lock_pool.get(key.lock_key):
+                resp = await orch.handle_message(key, answer)
+            if resp and resp.text:
+                await self._send_rich(room_id, resp.text)
+            return
+
         result = await route_callback(orch, key, callback_data)
         if result.handled:
             if result.text:
@@ -1016,12 +1025,14 @@ class MatrixBot:
         if callback_data.startswith("upg:"):
             await self._handle_upgrade_callback(room_id, callback_data)
         elif callback_data.startswith("ns:"):
-            await self._handle_ns_callback(room_id, key, callback_data)
+            async with self._lock_pool.get(key.lock_key):
+                await self._handle_ns_callback(room_id, key, callback_data)
         else:
-            # Unknown callback — treat as text input to the orchestrator
-            resp = await orch.handle_message(key, callback_data)
-            if resp and resp.text:
-                await self._send_rich(room_id, resp.text)
+            logger.warning("Ignoring unknown Matrix callback data=%s", callback_data[:80])
+            await self._send_rich(
+                room_id,
+                "Button expired. No prompt was sent to the provider.",
+            )
 
     # --- Upgrade callback ---
 
