@@ -1,0 +1,17 @@
+T10 foreground scope cap evidence
+
+Command:
+pytest tests/infra/test_scope_limiter.py tests/orchestrator/test_core.py tests/orchestrator/test_flows.py tests/messenger/telegram/test_middleware.py tests/bus/test_bus.py tests/bus/test_lock_pool.py tests/bus/test_envelope.py
+
+Result:
+271 passed in 38.89s
+
+Covered behavior:
+- Orchestrator owns ForegroundScopeLimiter configured from execution.max_parallel_scopes.
+- normal() and normal_streaming() acquire foreground capacity after session/repo resolution and before inflight/CLI execution.
+- A second distinct foreground scope is rejected when cap=1 and does not call CLI.
+- Capacity is released after completion, allowing a later distinct scope.
+
+Static checks:
+- ruff check on T10 changed files: All checks passed.
+- lsp_diagnostics on T10 changed files: No diagnostics found.

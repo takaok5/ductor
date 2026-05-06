@@ -1,0 +1,14 @@
+T13 blocked repo switch safe action evidence
+
+Implemented:
+- T12 blocked repo-switch response now includes a visible non-destructive `New session/topic` button.
+- Button routes to session tools (`qk:cmd:session`) and does not stop tasks/processes or confirm repo mutation.
+
+Verification:
+- Command: pytest tests/messenger/telegram/test_app.py -k "mobile_run_summary_includes_scope_repo_session_context or repo_selector_block_response_has_safe_choices"
+- Result: 2 passed.
+- Full file verification: pytest tests/messenger/telegram/test_app.py -> 175 passed.
+
+Covered scenario:
+- Blocked repo switch response includes text choices for new session/topic, stop current scope then retry, cancel.
+- Inline callbacks contain no `stop` and no `confirm_s` mutation callback.

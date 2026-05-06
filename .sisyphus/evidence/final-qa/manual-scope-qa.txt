@@ -1,0 +1,16 @@
+Commands:
+- pytest tests/e2e/test_dual_scope_e2e.py
+- pytest tests/messenger/telegram/test_stream_mirror.py
+
+Results:
+- tests/e2e/test_dual_scope_e2e.py -> 2 passed
+- tests/messenger/telegram/test_stream_mirror.py -> 12 passed
+
+Verified:
+- Dual scopes A/B acquire foreground capacity under cap=2.
+- Out-of-order task results preserve scope metadata.
+- Repo guardrail blocks active scope mutation.
+- Cross-scope plan approval does not execute.
+- Stream mirror index tracks scoped mirrors.
+- Topic 22 does not inherit Codex session ID from topic 11.
+- /stop in topic A does not cancel sibling topic B process/background/inflight state.

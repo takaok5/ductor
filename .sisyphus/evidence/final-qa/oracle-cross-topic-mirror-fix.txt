@@ -1,0 +1,12 @@
+Oracle retry verdict: FAIL before fix
+Blocking issue: stream mirror Codex session resolution could fallback across Telegram topics in the same chat_id.
+
+Fix:
+- _session_id_from_inflight() now only falls back to non-exact topic records when the requested key has no topic_id.
+- _session_id_from_sessions() now only falls back to non-exact topic records when the requested key has no topic_id.
+- Added negative test: requested topic 22 does not inherit topic 11 session IDs.
+
+Verification:
+- pytest tests/messenger/telegram/test_stream_mirror.py -> 12 passed
+- ruff check ductor_bot/messenger/telegram/stream_mirror.py tests/messenger/telegram/test_stream_mirror.py -> passed
+- LSP diagnostics clean for stream_mirror.py and test_stream_mirror.py

@@ -1,0 +1,18 @@
+Command: pytest tests/e2e/test_dual_scope_e2e.py
+Result: 2 passed
+
+Verified:
+- Scope A and Scope B acquire foreground capacity simultaneously under cap=2.
+- Background task results can complete out of order without losing scope metadata.
+- Task result for B preserves B repo_path/provider_session_id and does not inherit A.
+- Task result for A preserves A repo_path/provider_session_id and does not inherit B.
+- Stream mirror index contains both active scope mirror entries.
+- Repo switch guardrail blocks mutating active Scope A.
+- Plan approval token generated for Scope A is rejected from Scope B and does not execute.
+
+Focused integration set:
+- pytest tests/e2e/test_dual_scope_e2e.py tests/tasks/test_hub.py tests/messenger/telegram/test_stream_mirror.py tests/messenger/telegram/test_app.py -k "dual_scope_e2e or dual_scope_cap or scope_metadata or scoped or plan_mode or stream_mirror_writes_distinct" -> 12 passed
+
+Quality gates:
+- ruff check tests/e2e/test_dual_scope_e2e.py tests/e2e/__init__.py -> passed
+- LSP diagnostics clean for T16 files

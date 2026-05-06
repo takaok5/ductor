@@ -1,0 +1,26 @@
+T12 Busy repo switch guard evidence
+
+RED:
+- Command: pytest tests/infra/test_inflight.py tests/orchestrator/test_commands.py -k "has_scope or repo_switch_blocked or repo_path_blocked or repo_switch_same_repo"
+- Result: 5 failed, 1 passed, 69 deselected
+- Expected failures: missing InflightTracker.has_scope and missing repo-switch blockers.
+
+GREEN:
+- Command: pytest tests/infra/test_inflight.py tests/orchestrator/test_commands.py tests/messenger/telegram/test_app.py -k "has_scope or repo_switch_blocked or repo_path_blocked or repo_switch_same_repo or repo_selector_blocks_when_prompt_queued_for_key or repo_selector_guard_runs_before_dirty_confirmation or repo_selector_block_response_has_safe_choices"
+- Result: 9 passed, 240 deselected in 2.99s
+
+FULL TARGETED:
+- Command: pytest tests/infra/test_inflight.py tests/orchestrator/test_commands.py tests/messenger/telegram/test_app.py
+- Result: 249 passed in 11.51s
+
+QUALITY:
+- Command: ruff check ductor_bot/infra/inflight.py ductor_bot/orchestrator/selectors/repo_selector.py ductor_bot/orchestrator/commands.py ductor_bot/messenger/telegram/app.py tests/infra/test_inflight.py tests/orchestrator/test_commands.py tests/messenger/telegram/test_app.py
+- Result: All checks passed.
+- LSP diagnostics: no diagnostics found for changed files.
+
+Covered blockers:
+- Auto continua ON keeps current repo unchanged.
+- Active background task matching scope blocks switch.
+- Queued prompt blocks repo selector callback before mutation.
+- Dirty-worktree confirmation is bypassed by guard response when scope is unsafe.
+- New repo path is not appended to config when blocked.

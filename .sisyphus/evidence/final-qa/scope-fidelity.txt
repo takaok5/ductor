@@ -1,0 +1,9 @@
+Scope fidelity review evidence:
+- Active plan updated for T15, T16, T17, T18 completion and final QA scenario specificity.
+- Docs updated in docs/operator_multi_scope.md and module docs for ScopeKey, plan mode, repo guardrails, task scope metadata, and Lunel mirror index.
+- Tests cover scope model, inflight scope, limiter cap, task scope metadata, Telegram plan/repo guardrails, stream mirror topic isolation, and dual-scope E2E harness.
+
+Final commands:
+- pytest targeted multi-scope suite -> 99 passed
+- ruff check ductor_bot tests docs -> passed
+- mypy ductor_bot -> passed

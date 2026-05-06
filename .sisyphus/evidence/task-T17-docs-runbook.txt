@@ -1,0 +1,12 @@
+Command: ruff check docs
+Result: warning: No Python files found under the given path(s); All checks passed
+
+Updated documentation:
+- docs/operator_multi_scope.md: operator workflow, repo guardrail, plan mode, Auto continua/tasks, Lunel mirror, rollout checklist.
+- docs/README.md: added runbook to onboarding/index.
+- docs/modules/session.md: documented ScopeKey and migration behavior.
+- docs/modules/bot.md: documented scoped concurrency, repo switch guardrail, plan-mode callbacks.
+- docs/modules/tasks.md: documented task scope metadata and scoped result delivery.
+
+Note:
+- LSP diagnostics are not available for Markdown in this environment (no .md LSP configured).

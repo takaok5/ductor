@@ -1,0 +1,19 @@
+T8 out-of-order task results evidence
+
+Command:
+pytest tests/messenger/telegram/test_task_setup.py tests/tasks/test_models.py tests/tasks/test_registry.py tests/tasks/test_hub.py tests/bus/test_adapters.py
+
+Result:
+129 passed in 4.71s
+
+Covered behavior:
+- Two submitted tasks can complete out-of-order.
+- Delivered TaskResult keeps each task's thread_id/scope_id/repo_path/repo_id/provider_session_id bound to its original submit metadata.
+- from_task_result maps scope metadata onto Envelope so injection lock_key uses ("scope", scope_id).
+- Telegram task setup propagates active session scope metadata into TaskSubmit.
+
+Focused TDD red phase observed before implementation:
+- TaskSubmit had no scope_id/repo_path/repo_id/provider_session_id.
+- TaskEntry rejected scope_id constructor arg.
+- TaskResult had no scope_id.
+- from_task_result produced empty Envelope.scope_id.

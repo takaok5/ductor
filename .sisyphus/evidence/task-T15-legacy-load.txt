@@ -1,0 +1,12 @@
+Command: pytest tests/session/test_manager.py tests/infra/test_inflight.py tests/tasks/test_models.py tests/messenger/telegram/test_stream_mirror.py
+Result: 75 passed
+
+Verified:
+- Legacy sessions.json with unprefixed key and old top-level provider metrics loads without crash.
+- Legacy inflight_turns.json without scope metadata loads as legacy_scope=True with explicit empty scope fields.
+- Legacy tasks.json entries without scope metadata default to explicit empty scope fields.
+- Codex session resolution uses matching scoped/topic inflight turns before fallback.
+
+Quality gates:
+- ruff check ductor_bot/session/manager.py ductor_bot/infra/inflight.py ductor_bot/tasks/models.py ductor_bot/messenger/telegram/stream_mirror.py tests/session/test_manager.py tests/infra/test_inflight.py tests/tasks/test_models.py tests/messenger/telegram/test_stream_mirror.py -> passed
+- LSP diagnostics clean for changed T15 files

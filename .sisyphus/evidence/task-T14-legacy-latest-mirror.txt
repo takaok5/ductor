@@ -1,0 +1,10 @@
+T14 legacy latest mirror evidence
+
+Verification:
+- Command: pytest tests/messenger/telegram/test_stream_mirror.py
+- Result: 10 passed in 0.50s
+
+Covered scenario:
+- Scoped writes still update legacy stream_mirror.json.
+- Legacy mirror text, message_id, and scope_id match the scoped mirror payload.
+- Lunel falls back to legacy DUCTOR_STREAM_PATH when stream_mirror_index.json is absent or unreadable.

@@ -1,0 +1,17 @@
+Oracle post-fix verdict: FAIL before this fix
+Blocking issue: /stop from one Telegram topic aborted the whole chat_id and could kill sibling topic processes/tasks/sessions/inflight.
+
+Fix:
+- handle_abort() derives SessionKey and passes topic_id to orchestrator.abort().
+- Orchestrator.abort(chat_id, topic_id=...) now kills processes and legacy background tasks only for that topic.
+- Named sessions and chat-wide inflight completion only run for root/chat-wide aborts.
+- Topic abort completes only the active session's scope inflight record.
+- BackgroundObserver.cancel_all() accepts topic_id and filters by task.thread_id.
+- Added regression test: test_abort_in_topic_does_not_cancel_sibling_topic_scope.
+
+Verification:
+- pytest tests/orchestrator/test_core.py -k "abort_in_topic" -> 1 passed
+- pytest tests/orchestrator/test_core.py tests/messenger/telegram/test_app.py tests/session tests/infra tests/tasks tests/messenger/telegram/test_stream_mirror.py tests/e2e -k "abort_in_topic or stop or scope or inflight or stream_mirror or auto_continue or task_result or repo or plan_mode or dual_scope" -> 109 passed
+- Final focused suite -> 166 passed
+- ruff check ductor_bot tests docs -> passed
+- mypy ductor_bot -> passed

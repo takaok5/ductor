@@ -1,0 +1,16 @@
+T13 Telegram scope cues evidence
+
+Implemented:
+- Keyboard/mobile panel context line now includes repo@branch, model, provider session short id, scope short id, attachment, and busy/ready state.
+- Post-run mobile summary includes the same scope context so two topics can be distinguished after runs.
+- Existing `Context:` prefix preserved for compatibility while adding explicit `Scope` cue.
+
+Verification:
+- Command: pytest tests/messenger/telegram/test_app.py
+- Result: 175 passed in 5.60s
+- Command: ruff check ductor_bot/orchestrator/context_indicators.py ductor_bot/orchestrator/selectors/repo_selector.py ductor_bot/messenger/telegram/app.py tests/messenger/telegram/test_app.py
+- Result: All checks passed.
+- LSP diagnostics: no diagnostics found for changed T13 files.
+
+Covered scenario:
+- Post-run summary for topic 22 renders repo-a@dev, sid `019de43d...`, and scope `tg-1-22-...`.

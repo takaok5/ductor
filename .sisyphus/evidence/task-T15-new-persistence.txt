@@ -1,0 +1,11 @@
+Command: pytest tests/session/test_manager.py tests/messenger/telegram/test_stream_mirror.py
+Result: included in 75 passed T15 compatibility set
+
+Verified:
+- Re-saving a legacy session migrates it to canonical tg-prefixed storage key.
+- Persisted session JSON includes scope_id, repo_id, provider_sessions, and preserves provider session id.
+- Stream mirror writes scoped mirror files, legacy latest file, and stream_mirror_index.json metadata.
+
+Quality gates:
+- ruff passed for T15 touched files
+- LSP diagnostics clean for T15 touched files

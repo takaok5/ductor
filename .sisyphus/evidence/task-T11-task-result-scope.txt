@@ -1,0 +1,18 @@
+T11 task-result Auto continua scope propagation evidence
+
+Command:
+pytest tests/messenger/telegram/test_app.py tests/messenger/telegram/test_transport.py tests/messenger/telegram/test_middleware.py
+
+Result:
+298 passed in 29.96s
+
+Covered behavior:
+- TelegramTransport passes Envelope.scope_id/repo_path/repo_id/provider_session_id into _maybe_auto_continue_after_run.
+- _maybe_auto_continue_after_run validates expected task result scope before starting the next cycle.
+- SequentialMiddleware supports scoped tuple lock keys for pending queue checks.
+
+TDD red phase observed before implementation:
+- Auto continua used SessionKey.lock_key and ignored ScopeKey.lock_key.
+- _maybe_auto_continue_after_run did not accept expected scope metadata.
+- TelegramTransport did not pass Envelope scope metadata to Auto continua.
+- SequentialMiddleware.has_pending_for_key did not support scoped lock tuple shape.

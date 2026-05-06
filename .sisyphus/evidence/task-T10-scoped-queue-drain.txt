@@ -1,0 +1,16 @@
+T10 scoped queue drain evidence
+
+Command:
+pytest tests/infra/test_scope_limiter.py tests/orchestrator/test_core.py tests/orchestrator/test_flows.py tests/messenger/telegram/test_middleware.py tests/bus/test_bus.py tests/bus/test_lock_pool.py tests/bus/test_envelope.py
+
+Result:
+271 passed in 38.89s
+
+Covered behavior:
+- SequentialMiddleware.drain_pending(chat_id, lock_key=...) cancels only pending messages for the specified chat/topic lock key.
+- Existing drain_pending(chat_id) behavior remains chat-wide when lock_key is omitted.
+- Abort handling drains only the current SessionKey.lock_key queue.
+- Existing bus/envelope/lock-pool scoped locking tests still pass.
+
+Notes:
+- Test run emitted Windows asyncio transport ResourceWarnings from subprocess cleanup paths; pytest result was passing.

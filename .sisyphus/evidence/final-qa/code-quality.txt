@@ -1,0 +1,19 @@
+Commands:
+- pytest tests/session tests/infra tests/tasks tests/messenger/telegram tests/e2e -k "scope or inflight or stream_mirror or auto_continue or task_result or repo or plan_mode or dual_scope"
+- ruff check ductor_bot tests docs
+- mypy ductor_bot
+
+Results:
+- 99 passed, 1257 deselected
+- ruff: All checks passed
+- mypy: Success: no issues found in 268 source files
+
+Post-Oracle stop/scope fix:
+- pytest tests/session tests/infra tests/tasks tests/orchestrator tests/messenger/telegram tests/e2e -k "abort_in_topic or stop or scope or inflight or stream_mirror or auto_continue or task_result or repo or plan_mode or dual_scope" -> 166 passed
+- ruff check ductor_bot tests docs -> passed
+- mypy ductor_bot -> passed
+
+Additional targeted verification after Oracle blocker:
+- pytest tests/messenger/telegram/test_stream_mirror.py -> 12 passed
+- ruff check ductor_bot/messenger/telegram/stream_mirror.py tests/messenger/telegram/test_stream_mirror.py -> passed
+- LSP diagnostics clean for stream_mirror.py and test_stream_mirror.py

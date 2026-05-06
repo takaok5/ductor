@@ -1,0 +1,20 @@
+T14 Lunel scope mirror index evidence
+
+Implemented:
+- Stream mirror index now exposes latest_scope_id/latest_path for Lunel discovery.
+- Per-scope index entries now include provider, model, started_at, prompt_preview, last_tool, and tool_count.
+- Lunel Codex provider now resolves the current Ductor stream from stream_mirror_index.json before falling back to legacy stream_mirror.json.
+- Lunel watcher now reacts to both stream_mirror.json and stream_mirror_index.json changes.
+
+Verification:
+- Command: pytest tests/messenger/telegram/test_stream_mirror.py
+- Result: 10 passed in 0.50s
+- Command: node --check C:\Users\FAT-E\AppData\Roaming\npm\node_modules\lunel-cli\dist\ai\codex.js
+- Result: syntax check passed.
+- Command: ruff check ductor_bot/messenger/telegram/stream_mirror.py tests/messenger/telegram/test_stream_mirror.py
+- Result: All checks passed.
+- LSP diagnostics: no diagnostics found for changed Ductor T14 files.
+
+Covered scenario:
+- Two simultaneous scoped mirrors write distinct files and index entries.
+- Index preserves structured shell/worker activity metadata through last_tool/tool_count.

@@ -1,0 +1,12 @@
+Command: pytest tests/messenger/telegram/test_app.py -k "plan_mode"
+Result: 5 passed, 175 deselected
+
+Verified:
+- Approval after scope/repo/provider session metadata changes is refused.
+- Cross-topic approval using another scope key is refused.
+- Stale/cross-scope callbacks show "Plan approval expired" and do not start execution.
+
+Follow-up verification:
+- pytest tests/messenger/telegram/test_app.py -> 180 passed
+- ruff check ductor_bot/messenger/telegram/app.py tests/messenger/telegram/test_app.py -> passed
+- LSP diagnostics clean for app.py and test_app.py

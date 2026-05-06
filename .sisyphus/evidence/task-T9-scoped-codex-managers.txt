@@ -1,0 +1,17 @@
+T9 scoped Codex app-server managers evidence
+
+Command:
+pytest tests/cli/test_codex_app_server.py tests/cli/test_codex_app_server_provider.py tests/cli/test_service_extended.py tests/orchestrator/test_flows.py
+
+Result:
+101 passed in 4.26s
+
+Covered behavior:
+- CodexAppServerCLI uses a scoped CodexAppServerManager when provider_process_scope_id is present.
+- Different provider_process_scope_id values get different managers.
+- External backend adoption in one scoped manager does not overwrite another scoped manager.
+- Shutdown stops the shared manager plus all scoped managers.
+
+Static checks:
+- ruff check on T9 changed files: All checks passed.
+- lsp_diagnostics on T9 changed files: No diagnostics found.

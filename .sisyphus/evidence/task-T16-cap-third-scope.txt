@@ -1,0 +1,11 @@
+Command: pytest tests/e2e/test_dual_scope_e2e.py -k "dual_scope_cap"
+Result: included in 2 passed T16 harness
+
+Verified:
+- ForegroundScopeLimiter allows Scope A and Scope B with max_parallel_scopes=2.
+- Third distinct Scope C is rejected.
+- Active scope set remains exactly A+B after rejection.
+
+Quality gates:
+- ruff passed for T16 files
+- LSP diagnostics clean for T16 files

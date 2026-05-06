@@ -1,0 +1,17 @@
+T11 Auto continua scope-bound evidence
+
+Command:
+pytest tests/messenger/telegram/test_app.py tests/messenger/telegram/test_transport.py tests/messenger/telegram/test_middleware.py
+
+Result:
+298 passed in 29.96s
+
+Covered behavior:
+- Auto continua checks pending queue with the active session ScopeKey.lock_key.
+- Queued messages for the same scope pause Auto continua.
+- Queued messages for a different repo/provider-session scope do not pause Auto continua.
+- Task-result-triggered Auto continua skips when expected scope metadata mismatches the active session.
+
+Static checks:
+- ruff check on T11 files: All checks passed.
+- lsp_diagnostics on T11 files: No diagnostics found.

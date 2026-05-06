@@ -1,0 +1,20 @@
+Oracle retry initially returned FAIL for cross-topic StreamMirror fallback.
+
+Blocking issue fixed:
+- _session_id_from_inflight() no longer falls back from requested topic B to topic A for same chat_id.
+- _session_id_from_sessions() no longer falls back from requested topic B to topic A for same chat_id.
+- Added regression test: test_resolve_codex_session_id_does_not_fallback_across_topics.
+
+Post-fix verification:
+- pytest tests/messenger/telegram/test_stream_mirror.py -> 12 passed
+- Final focused suite -> 99 passed
+- ruff -> passed
+- mypy -> passed
+
+Momus plan blockers fixed:
+- Final Verification F1-F4 now include executable QA scenarios and evidence paths.
+- Stale app.py reference lines for T11/T12 updated to current code locations.
+
+Oracle post-fix blocker fixed:
+- /stop in a Telegram topic no longer aborts sibling topics in the same chat_id.
+- Topic abort filters process/background cancellation by topic_id and completes only that scope's inflight record.

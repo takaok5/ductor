@@ -1,0 +1,18 @@
+T9 provider process scope propagation evidence
+
+Command:
+pytest tests/cli/test_codex_app_server.py tests/cli/test_codex_app_server_provider.py tests/cli/test_service_extended.py tests/orchestrator/test_flows.py
+
+Result:
+101 passed in 4.26s
+
+Covered behavior:
+- AgentRequest carries provider_process_scope_id.
+- CLIService passes provider_process_scope_id into CLIConfig.
+- normal flow derives distinct provider_process_scope_id values for different chat/topic/repo scopes.
+- provider_process_scope_id remains stable after the provider session id is created/updated.
+
+TDD red phase observed before implementation:
+- get_scoped_codex_app_server_manager import failed.
+- AgentRequest/CLIConfig did not carry provider_process_scope_id.
+- CodexAppServerCLI defaulted to shared manager for all app-server calls.

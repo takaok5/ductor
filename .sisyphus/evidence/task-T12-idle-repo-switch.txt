@@ -1,0 +1,16 @@
+T12 Idle repo switch regression evidence
+
+Command:
+- pytest tests/infra/test_inflight.py tests/orchestrator/test_commands.py tests/messenger/telegram/test_app.py
+
+Result:
+- 249 passed in 11.51s
+
+Idle coverage:
+- Existing /repo selection still persists configured repository on idle chat session.
+- Existing /repo path still appends and selects a new repository on idle chat session.
+- Same-repo selection is allowed even when guard conditions such as Auto continua are present, because no repo mutation occurs.
+
+Guard UI coverage:
+- Blocked response contains safe choices: new session/topic on target repo, stop current scope then retry, cancel.
+- Blocked response exposes only non-destructive callbacks; no stop/confirm mutation callback is emitted.
