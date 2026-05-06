@@ -176,7 +176,8 @@ async def run_startup(bot: TelegramBot) -> None:
     bot._bot_username = (me.username or "").lower()
     logger.info("Bot online: @%s (id=%d)", me.username, me.id)
 
-    await bot._sync_commands()
+    commands_updated = await bot._sync_commands()
+    await bot._refresh_quick_keyboard_if_needed(commands_updated=commands_updated)
     bot._restart_watcher = asyncio.create_task(bot._watch_restart_marker())
 
     # Audit groups on startup and start periodic 24h check

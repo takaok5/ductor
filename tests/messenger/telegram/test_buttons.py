@@ -110,8 +110,9 @@ class TestExtractButtons:
         assert all_buttons[0].text == "Real"
         assert "`[button:fake]`" in clean
 
-    def test_callback_data_truncated_at_64_bytes(self) -> None:
-        from ductor_bot.messenger.telegram.buttons import extract_buttons
+    def test_callback_data_indirection_preserves_long_text(self) -> None:
+        from ductor_bot.messenger.telegram.buttons import extract_buttons, parse_answer_callback
+        from ductor_bot.messenger.telegram.callback_data import resolve_callback_data
 
         long_text = "A" * 100
         text = f"[button:{long_text}]"
@@ -120,6 +121,9 @@ class TestExtractButtons:
         btn = markup.inline_keyboard[0][0]
         assert btn.callback_data is not None
         assert len(btn.callback_data.encode("utf-8")) <= 64
+        resolved = resolve_callback_data(btn.callback_data)
+        assert resolved is not None
+        assert parse_answer_callback(resolved) == long_text
 
     def test_callback_data_preserves_short_text(self) -> None:
         from ductor_bot.messenger.telegram.buttons import extract_buttons
@@ -137,6 +141,23 @@ class TestExtractButtons:
         assert is_answer_callback("ans:Approve") is True
         assert parse_answer_callback("ans:Approve") == "Approve"
         assert parse_answer_callback("qk:cmd:status") is None
+
+    def test_named_session_callback_indirection_preserves_full_payload(self) -> None:
+        from ductor_bot.messenger.telegram.buttons import extract_buttons_for_session
+        from ductor_bot.messenger.telegram.callback_data import resolve_callback_data
+        from ductor_bot.messenger.telegram.callbacks import parse_ns_callback
+
+        session_name = "session-" + "x" * 80
+        label = "Approve " + "A" * 80
+        _clean, markup = extract_buttons_for_session(f"[button:{label}]", session_name)
+
+        assert markup is not None
+        callback_data = markup.inline_keyboard[0][0].callback_data
+        assert callback_data is not None
+        assert len(callback_data.encode("utf-8")) <= 64
+        resolved = resolve_callback_data(callback_data)
+        assert resolved is not None
+        assert parse_ns_callback(resolved) == (session_name, label)
 
     def test_special_characters_in_button_text(self) -> None:
         from ductor_bot.messenger.telegram.buttons import extract_buttons

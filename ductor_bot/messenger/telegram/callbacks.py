@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import contextlib
 import html as html_mod
+import re
 from typing import TYPE_CHECKING
 
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest
 
-from ductor_bot.messenger.telegram.formatting import markdown_to_telegram_html
+from ductor_bot.messenger.telegram.callback_data import encode_callback_data
+from ductor_bot.messenger.telegram.formatting import markdown_to_telegram_html, split_html_message
 from ductor_bot.orchestrator.selectors.models import ButtonGrid, SelectorResponse
 
 if TYPE_CHECKING:
@@ -35,7 +37,10 @@ def button_grid_to_markup(grid: ButtonGrid | None) -> InlineKeyboardMarkup | Non
 
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=btn.text, callback_data=btn.callback_data) for btn in row]
+            [
+                InlineKeyboardButton(text=btn.text, callback_data=encode_callback_data(btn.callback_data))
+                for btn in row
+            ]
             for row in grid.rows
         ]
     )
@@ -51,16 +56,59 @@ async def edit_selector_response(
     chat_id: int,
     message_id: int,
     resp: SelectorResponse,
+    *,
+    thread_id: int | None = None,
 ) -> None:
     """Edit a message in-place with a ``SelectorResponse``."""
-    with contextlib.suppress(TelegramBadRequest):
+    html_text = markdown_to_telegram_html(resp.text)
+    chunks = split_html_message(html_text)
+    if not chunks:
+        return
+
+    markup = button_grid_to_markup(resp.buttons)
+    first_markup = markup if len(chunks) == 1 else None
+    try:
         await bot.edit_message_text(
-            text=markdown_to_telegram_html(resp.text),
+            text=chunks[0],
             chat_id=chat_id,
             message_id=message_id,
-            reply_markup=button_grid_to_markup(resp.buttons),
+            reply_markup=first_markup,
             parse_mode=ParseMode.HTML,
         )
+    except TelegramBadRequest:
+        plain_chunks = split_html_message(_plain_from_html(html_text))
+        if not plain_chunks:
+            return
+        with contextlib.suppress(TelegramBadRequest):
+            await bot.edit_message_text(
+                text=plain_chunks[0],
+                chat_id=chat_id,
+                message_id=message_id,
+                reply_markup=markup if len(plain_chunks) == 1 else None,
+                parse_mode=None,
+            )
+        for index, chunk in enumerate(plain_chunks[1:], start=1):
+            await bot.send_message(
+                chat_id=chat_id,
+                text=chunk,
+                parse_mode=None,
+                reply_markup=markup if index == len(plain_chunks) - 1 else None,
+                message_thread_id=thread_id,
+            )
+        return
+
+    for index, chunk in enumerate(chunks[1:], start=1):
+        await bot.send_message(
+            chat_id=chat_id,
+            text=chunk,
+            parse_mode=ParseMode.HTML,
+            reply_markup=markup if index == len(chunks) - 1 else None,
+            message_thread_id=thread_id,
+        )
+
+
+def _plain_from_html(text: str) -> str:
+    return html_mod.unescape(re.sub(r"<[^>]+>", "", text))
 
 
 # ---------------------------------------------------------------------------

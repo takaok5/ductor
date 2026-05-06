@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from aiogram.types import Message
+from aiogram.types import Message, TelegramObject
 
 
 def _make_message(
@@ -73,8 +74,7 @@ class TestAuthMiddleware:
 
         mw = AuthMiddleware(allowed_user_ids={100})
         handler = AsyncMock(return_value="pass")
-        event = MagicMock()  # Not a Message or CallbackQuery
-        event.__class__ = type("Update", (), {})
+        event = cast("TelegramObject", object())  # Not a Message or CallbackQuery
 
         result = await mw(handler, event, {})
         handler.assert_called_once()
@@ -443,6 +443,24 @@ class TestSequentialMiddleware:
         quick_handler.assert_not_called()
         handler.assert_called_once()
 
+    async def test_pending_input_handler_bypasses_locked_queue(self) -> None:
+        from ductor_bot.messenger.telegram.middleware import SequentialMiddleware
+
+        mw = SequentialMiddleware()
+        pending_handler = AsyncMock(return_value=True)
+        mw.set_pending_input_handler(pending_handler)
+        handler = AsyncMock(return_value="queued")
+        msg = _make_message(chat_id=1, text="Approve")
+        lock = mw.get_lock((1, None))
+
+        async with lock:
+            result = await mw(handler, msg, {})
+
+        assert result is None
+        pending_handler.assert_awaited_once_with(1, msg)
+        handler.assert_not_awaited()
+        assert mw.has_pending(1) is False
+
 
 class TestGetLock:
     """Tests for SequentialMiddleware.get_lock()."""
@@ -506,13 +524,19 @@ class TestIsQuickCommand:
             ("/cron", True),
             ("/diagnose", True),
             ("/control", True),
+            ("/automation", True),
             ("/files", True),
             ("/activity", True),
+            ("/commands", True),
             ("/help", True),
+            ("/agent_commands", True),
+            ("/info", True),
             ("/STATUS", True),
             ("  /status  ", True),
             ("/model", True),
             ("/model sonnet", True),
+            ("/response", True),
+            ("/response technical", True),
             ("/status@my_bot", True),
             ("/model@my_bot gpt-5.3-codex", True),
             ("/where", True),
@@ -522,6 +546,8 @@ class TestIsQuickCommand:
             ("/stop", True),
             ("/restart", False),
             ("Control Panel", True),
+            ("Automation", True),
+            ("Commands", True),
             ("Choose Repo", True),
             ("choose repo", True),
             ("Repo", True),
@@ -645,6 +671,129 @@ class TestQueueManagement:
         count = await mw.drain_pending(10)
         assert count == 1
 
+    async def test_drain_pending_can_target_one_lock_key(self) -> None:
+        from ductor_bot.messenger.telegram.middleware import SequentialMiddleware, _QueueEntry
+
+        mw = SequentialMiddleware()
+        topic_10 = _QueueEntry(
+            entry_id=1,
+            chat_id=10,
+            message_id=101,
+            text_preview="topic 10",
+            lock_key=(10, 10),
+        )
+        topic_20 = _QueueEntry(
+            entry_id=2,
+            chat_id=10,
+            message_id=102,
+            text_preview="topic 20",
+            lock_key=(10, 20),
+        )
+        mw._pending[10] = [topic_10, topic_20]
+
+        count = await mw.drain_pending(10, lock_key=(10, 10))
+
+        assert count == 1
+        assert topic_10.cancelled is True
+        assert topic_20.cancelled is False
+
+    def test_has_pending_for_key_filters_cancelled_and_other_topics(self) -> None:
+        from ductor_bot.messenger.telegram.middleware import SequentialMiddleware, _QueueEntry
+
+        mw = SequentialMiddleware()
+        mw._pending[10] = [
+            _QueueEntry(
+                entry_id=1,
+                chat_id=10,
+                message_id=101,
+                text_preview="other",
+                lock_key=(10, None),
+            ),
+            _QueueEntry(
+                entry_id=2,
+                chat_id=10,
+                message_id=102,
+                text_preview="cancelled",
+                lock_key=(10, 22),
+                cancelled=True,
+            ),
+            _QueueEntry(
+                entry_id=3,
+                chat_id=10,
+                message_id=103,
+                text_preview="active",
+                lock_key=(10, 33),
+            ),
+        ]
+
+        assert mw.has_pending_for_key((10, 22)) is False
+        assert mw.has_pending_for_key((10, 33)) is True
+        assert mw.has_pending_for_key((99, 33)) is False
+
+    def test_has_pending_for_key_supports_scope_lock_key(self) -> None:
+        from ductor_bot.messenger.telegram.middleware import SequentialMiddleware, _QueueEntry
+
+        mw = SequentialMiddleware()
+        scope_key = ("tg", 10, 22, "repo-a", "thread-a")
+        other_scope = ("tg", 10, 22, "repo-b", "thread-b")
+        mw._pending[10] = [
+            _QueueEntry(
+                entry_id=1,
+                chat_id=10,
+                message_id=101,
+                text_preview="scoped",
+                lock_key=scope_key,
+            )
+        ]
+
+        assert mw.has_pending_for_key(scope_key) is True
+        assert mw.has_pending_for_key(other_scope) is False
+
+    async def test_promote_entry_sends_that_prompt_next(self) -> None:
+        from ductor_bot.messenger.telegram.middleware import SequentialMiddleware
+
+        mw = SequentialMiddleware()
+        bot = AsyncMock()
+        bot.send_message = AsyncMock(return_value=MagicMock(message_id=999))
+        bot.delete_message = AsyncMock()
+        bot.edit_message_text = AsyncMock()
+        mw.set_bot(bot)
+
+        acquired = asyncio.Event()
+        release = asyncio.Event()
+        handled_texts: list[str] = []
+
+        async def slow_handler(_event: object, _data: dict[str, object]) -> None:
+            acquired.set()
+            await release.wait()
+            handled_texts.append("slow")
+
+        async def text_handler(event: object, _data: dict[str, object]) -> None:
+            handled_texts.append(getattr(event, "text", "") or "")
+
+        msg1 = _make_message(chat_id=1, text="first")
+        msg1.message_id = 1
+        task1 = asyncio.create_task(mw(slow_handler, msg1, {}))
+        await acquired.wait()
+
+        msg2 = _make_message(chat_id=1, text="second")
+        msg2.message_id = 2
+        msg3 = _make_message(chat_id=1, text="third")
+        msg3.message_id = 3
+        task2 = asyncio.create_task(mw(text_handler, msg2, {}))
+        task3 = asyncio.create_task(mw(text_handler, msg3, {}))
+        await asyncio.sleep(0.01)
+
+        third_entry_id = mw._pending[1][1].entry_id
+        assert await mw.promote_entry(1, third_entry_id) is True
+
+        release.set()
+        await task1
+        await task2
+        await task3
+
+        assert handled_texts == ["slow", "third", "second"]
+
     async def test_cancelled_entry_skips_handler(self) -> None:
         """When a queued message is cancelled, the handler is not invoked."""
         from ductor_bot.messenger.telegram.middleware import SequentialMiddleware
@@ -735,6 +884,164 @@ class TestQueueManagement:
         assert handler_calls == ["slow"]
         abort_handler.assert_called_once()
 
+    async def test_queued_text_messages_coalesce_into_one_handler_call(self) -> None:
+        from ductor_bot.messenger.telegram.middleware import SequentialMiddleware
+
+        mw = SequentialMiddleware()
+        bot = AsyncMock()
+        bot.send_message = AsyncMock(return_value=MagicMock(message_id=999))
+        bot.delete_message = AsyncMock()
+        mw.set_bot(bot)
+
+        acquired = asyncio.Event()
+        release = asyncio.Event()
+        handled_texts: list[str] = []
+
+        async def slow_handler(_event: object, _data: dict[str, object]) -> None:
+            acquired.set()
+            await release.wait()
+            handled_texts.append("slow")
+
+        async def text_handler(event: object, _data: dict[str, object]) -> None:
+            handled_texts.append(getattr(event, "text", "") or "")
+
+        msg1 = _make_message(chat_id=1, text="first")
+        msg1.message_id = 1
+        task1 = asyncio.create_task(mw(slow_handler, msg1, {}))
+        await acquired.wait()
+
+        msg2 = _make_message(chat_id=1, text="second")
+        msg2.message_id = 2
+        msg3 = _make_message(chat_id=1, text="third")
+        msg3.message_id = 3
+        task2 = asyncio.create_task(mw(text_handler, msg2, {}))
+        task3 = asyncio.create_task(mw(text_handler, msg3, {}))
+        await asyncio.sleep(0.01)
+
+        release.set()
+        await task1
+        await task2
+        await task3
+
+        assert handled_texts == ["slow", "second\n\nthird"]
+        assert bot.send_message.await_count == 2
+        assert bot.delete_message.await_count == 2
+
+    async def test_queued_command_blocks_text_coalescing_past_it(self) -> None:
+        from ductor_bot.messenger.telegram.middleware import SequentialMiddleware
+
+        mw = SequentialMiddleware()
+        bot = AsyncMock()
+        bot.send_message = AsyncMock(return_value=MagicMock(message_id=999))
+        bot.delete_message = AsyncMock()
+        mw.set_bot(bot)
+
+        acquired = asyncio.Event()
+        release = asyncio.Event()
+        handled_texts: list[str] = []
+
+        async def slow_handler(_event: object, _data: dict[str, object]) -> None:
+            acquired.set()
+            await release.wait()
+            handled_texts.append("slow")
+
+        async def text_handler(event: object, _data: dict[str, object]) -> None:
+            handled_texts.append(getattr(event, "text", "") or "")
+
+        msg1 = _make_message(chat_id=1, text="first")
+        msg1.message_id = 1
+        task1 = asyncio.create_task(mw(slow_handler, msg1, {}))
+        await acquired.wait()
+
+        msg2 = _make_message(chat_id=1, text="second")
+        msg2.message_id = 2
+        msg3 = _make_message(chat_id=1, text="/restart")
+        msg3.message_id = 3
+        msg4 = _make_message(chat_id=1, text="third")
+        msg4.message_id = 4
+        task2 = asyncio.create_task(mw(text_handler, msg2, {}))
+        task3 = asyncio.create_task(mw(text_handler, msg3, {}))
+        task4 = asyncio.create_task(mw(text_handler, msg4, {}))
+        await asyncio.sleep(0.01)
+
+        release.set()
+        await task1
+        await task2
+        await task3
+        await task4
+
+        assert handled_texts == ["slow", "second", "/restart", "third"]
+
+    async def test_idle_text_messages_coalesce_before_first_handler_call(self) -> None:
+        from ductor_bot.messenger.telegram.middleware import SequentialMiddleware
+
+        mw = SequentialMiddleware()
+        bot = AsyncMock()
+        bot.send_message = AsyncMock(return_value=MagicMock(message_id=999))
+        bot.delete_message = AsyncMock()
+        mw.set_bot(bot)
+        handled_texts: list[str] = []
+
+        async def text_handler(event: object, _data: dict[str, object]) -> None:
+            handled_texts.append(getattr(event, "text", "") or "")
+
+        msg1 = _make_message(chat_id=1, text="first")
+        msg1.message_id = 1
+        msg2 = _make_message(chat_id=1, text="second")
+        msg2.message_id = 2
+        msg3 = _make_message(chat_id=1, text="third")
+        msg3.message_id = 3
+
+        with (
+            patch("ductor_bot.messenger.telegram.middleware._QUEUE_HEAD_COALESCE_GRACE_SECONDS", 0.05),
+            patch("ductor_bot.messenger.telegram.middleware._QUEUE_HEAD_INDICATOR_DELAY_SECONDS", 0.01),
+        ):
+            task1 = asyncio.create_task(mw(text_handler, msg1, {}))
+            await asyncio.sleep(0.01)
+            task2 = asyncio.create_task(mw(text_handler, msg2, {}))
+            task3 = asyncio.create_task(mw(text_handler, msg3, {}))
+            await task1
+            await task2
+            await task3
+            await asyncio.sleep(0.02)
+
+        assert handled_texts == ["first\n\nsecond\n\nthird"]
+        bot.send_message.assert_not_awaited()
+
+    async def test_idle_command_blocks_text_coalescing_past_it(self) -> None:
+        from ductor_bot.messenger.telegram.middleware import SequentialMiddleware
+
+        mw = SequentialMiddleware()
+        bot = AsyncMock()
+        bot.send_message = AsyncMock(return_value=MagicMock(message_id=999))
+        bot.delete_message = AsyncMock()
+        mw.set_bot(bot)
+        handled_texts: list[str] = []
+
+        async def text_handler(event: object, _data: dict[str, object]) -> None:
+            handled_texts.append(getattr(event, "text", "") or "")
+
+        msg1 = _make_message(chat_id=1, text="first")
+        msg1.message_id = 1
+        msg2 = _make_message(chat_id=1, text="/restart")
+        msg2.message_id = 2
+        msg3 = _make_message(chat_id=1, text="third")
+        msg3.message_id = 3
+
+        with (
+            patch("ductor_bot.messenger.telegram.middleware._QUEUE_HEAD_COALESCE_GRACE_SECONDS", 0.05),
+            patch("ductor_bot.messenger.telegram.middleware._QUEUE_HEAD_INDICATOR_DELAY_SECONDS", 0.01),
+        ):
+            task1 = asyncio.create_task(mw(text_handler, msg1, {}))
+            await asyncio.sleep(0.01)
+            task2 = asyncio.create_task(mw(text_handler, msg2, {}))
+            task3 = asyncio.create_task(mw(text_handler, msg3, {}))
+            await task1
+            await task2
+            await task3
+
+        assert handled_texts == ["first", "/restart", "third"]
+
     async def test_stop_kills_active_cli_process(self) -> None:
         """End-to-end style: /stop kills the active CLI process via process tree."""
         from ductor_bot.cli.process_registry import ProcessRegistry
@@ -821,6 +1128,13 @@ class TestForumTopicIndicator:
         bot.send_message.assert_called_once()
         call_kwargs = bot.send_message.call_args.kwargs
         assert call_kwargs.get("message_thread_id") == 42
+        call_args = bot.send_message.call_args.args
+        assert "Prompt queued" in call_args[1]
+        assert "Position: 1" in call_args[1]
+        assert "second" in call_args[1]
+        markup = call_kwargs["reply_markup"]
+        assert markup.inline_keyboard[0][0].text == "Invia subito"
+        assert markup.inline_keyboard[0][1].text == "Cancel this queued prompt"
 
         release.set()
         await task1

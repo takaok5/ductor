@@ -6,9 +6,11 @@ import asyncio
 import contextlib
 import inspect
 import logging
-from collections.abc import Awaitable, Callable
+import secrets
+from collections.abc import Awaitable, Callable, Hashable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -25,6 +27,7 @@ from aiogram.types import (
 
 from ductor_bot.bus.bus import MessageBus
 from ductor_bot.bus.lock_pool import LockPool
+from ductor_bot.cli.user_input_registry import get_pending_user_input_registry
 from ductor_bot.commands import BOT_COMMANDS as _COMMAND_DEFS
 from ductor_bot.commands import MULTIAGENT_SUB_COMMANDS as _MA_SUB_DEFS
 from ductor_bot.config import AgentConfig
@@ -36,6 +39,7 @@ from ductor_bot.infra.version import VersionInfo, get_current_version
 from ductor_bot.log_context import set_log_context
 from ductor_bot.messenger.notifications import NotificationService
 from ductor_bot.messenger.telegram.buttons import parse_answer_callback
+from ductor_bot.messenger.telegram.callback_data import encode_callback_data, resolve_callback_data
 from ductor_bot.messenger.telegram.callbacks import (
     button_grid_to_markup,
     edit_selector_response,
@@ -71,10 +75,12 @@ from ductor_bot.messenger.telegram.message_dispatch import (
 )
 from ductor_bot.messenger.telegram.middleware import (
     MQ_PREFIX,
+    MQ_SEND_NOW_PREFIX,
     AuthMiddleware,
     SequentialMiddleware,
     is_quick_command,
 )
+from ductor_bot.messenger.telegram.pending_input import parse_user_input_callback
 from ductor_bot.messenger.telegram.sender import (
     SendRichOpts,
     build_contextual_reply_keyboard,
@@ -86,12 +92,26 @@ from ductor_bot.messenger.telegram.sender import (
 from ductor_bot.messenger.telegram.sender import (
     send_files_from_text as _send_files_from_text,
 )
+from ductor_bot.messenger.telegram.task_setup import (
+    ParsedTaskSetup,
+    TaskSetupKind,
+    TaskSetupWizard,
+    apply_wizard_answer,
+    create_from_setup,
+    wizard_prompt,
+)
 from ductor_bot.messenger.telegram.topic import (
     TopicNameCache,
     get_session_key,
     get_thread_id,
 )
 from ductor_bot.messenger.telegram.typing import TypingContext as _TypingContext
+from ductor_bot.messenger.telegram.ux_state import (
+    TelegramUxState,
+    queue_expired_html,
+    ux_state_plain_text,
+    ux_state_spec,
+)
 from ductor_bot.messenger.telegram.welcome import (
     build_welcome_keyboard,
     build_welcome_text,
@@ -100,9 +120,12 @@ from ductor_bot.messenger.telegram.welcome import (
     resolve_welcome_callback,
 )
 from ductor_bot.multiagent.bus import AsyncInterAgentResult
+from ductor_bot.orchestrator.auto_reply_prompts import build_loop_auto_reply_prompt
+from ductor_bot.orchestrator.harness_status import HarnessStatus, extract_harness_status
 from ductor_bot.orchestrator.selectors.git_changes import ChangedFiles, get_changed_files
 from ductor_bot.orchestrator.selectors.models import Button, ButtonGrid, SelectorResponse
 from ductor_bot.session.key import SessionKey
+from ductor_bot.session.manager import SessionData
 from ductor_bot.tasks.models import TaskResult
 from ductor_bot.text.response_format import SEP, fmt
 from ductor_bot.workspace.paths import DuctorPaths
@@ -117,8 +140,57 @@ logger = logging.getLogger(__name__)
 _WELCOME_IMAGE = Path(__file__).resolve().parent / "ductor_images" / "welcome.png"
 _CAPTION_LIMIT = 1024
 _KEYBOARD_TIP_DELETE_SECONDS = 18.0
-_BUSY_STATE_CHANGE_TEXT = "Chat busy. Press Stop or wait for the active task before changing session state."
+_BUSY_STATE_CHANGE_TEXT = ux_state_plain_text(TelegramUxState.BUSY)
 _QK_PREFIX = "qk:"
+_POST_RUN_PREFIX = "prf:"
+_AUTO_CONTINUE_PREFIX = "acn:"
+_POST_RUN_CONTINUE_PROMPT = (
+    "## DUCTOR AUTO CONTINUA\n"
+    "Trigger: the previous visible response ended with a continuation status.\n\n"
+    "Continue the current task only within the active project protocol.\n"
+    "This is not a heartbeat or health check; never reply HEARTBEAT_OK.\n"
+    "Re-evaluate current state before acting, including any delegated/background task result, "
+    "then perform exactly the next useful cycle.\n"
+    "If the previous state was completed, continue with the next recommended action or the next planned cycle; "
+    "do not stop only because the last visible status says completed.\n"
+    "Do not merely acknowledge transport, bot status, heartbeat state, or the trigger text.\n"
+    "Do not start unrelated work, and obey stop gates.\n"
+    "If continuing requires a decision or approval, ask one clear question instead.\n"
+    "End your visible response with exactly one final non-empty line in the project protocol format: "
+    "STATO: <status> - <short reason>."
+)
+_POST_RUN_STATUS_RECOVERY_PROMPT = (
+    "## DUCTOR AUTO CONTINUA RECOVERY\n"
+    "Your previous visible response did not end with the required final STATO line.\n\n"
+    "Re-evaluate the current task state before acting; missing STATO is not itself a blocker.\n"
+    "This is not a heartbeat or health check; never reply HEARTBEAT_OK.\n"
+    "If a delegated/background task was started, inspect or integrate its result instead of stopping only because "
+    "the final status line was missing.\n"
+    "If the safe next action is clear and no approval, decision, risk review, or verification gate is required, "
+    "continue exactly one next cycle within the active project protocol.\n"
+    "If a decision, approval, risk, or verification is required, ask one clear question instead.\n"
+    "End your visible response with exactly one final non-empty line in the project protocol format: "
+    "STATO: <status> - <short reason>."
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _AutoContinueScopeContext:
+    session: object
+    scope_id: str
+    scope_lock_key: tuple[Hashable, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _PlanModeDraft:
+    token: str
+    text: str
+    scope_id: str
+    repo_path: str
+    repo_id: str
+    provider_session_id: str
+_AUTO_CONTINUE_STATUSES = frozenset({"COMPLETATO", "CICLO COMPLETATO", "ANALISI COMPLETATA"})
+_REPLY_KEYBOARD_SCHEMA_VERSION = "commands-palette-v2"
 
 # Backward-compatible patch points used by tests.
 TypingContext = _TypingContext
@@ -130,7 +202,22 @@ _BOT_COMMANDS: list[BotCommand] = [
 
 _CMD_DESC: dict[str, str] = {**dict(_COMMAND_DEFS), **dict(_MA_SUB_DEFS)}
 
-_SPECIAL_ROUTER_COMMANDS = frozenset({"help", "new", "session", "sessions", "stop", "stop_all"})
+_SPECIAL_ROUTER_COMMANDS = frozenset(
+    {
+        "agent_commands",
+        "commands",
+        "help",
+        "info",
+        "new",
+        "restart",
+        "session",
+        "sessions",
+        "showfiles",
+        "stop",
+        "stop_all",
+        "tasks",
+    }
+)
 _POWER_ROUTER_COMMANDS = ("memory", "cron", "diagnose", "upgrade", "repos", "projects", "detach")
 _MAIN_AGENT_ROUTER_COMMANDS = ("agents", "agent_start", "agent_stop", "agent_restart")
 
@@ -169,19 +256,43 @@ def _build_help_text() -> str:
         SEP,
         visible_commands,
         SEP,
-        "Power commands still available: `/session`, `/sessions`, `/detach`, `/projects`, `/tasks`, `/cron`, `/showfiles`, `/restart`",
+        "Power commands still available: `/automation`, `/session`, `/sessions`, `/detach`, `/projects`, `/tasks`, `/cron`, `/showfiles`, `/restart`",
         t("help.footer"),
     )
+
+
+def _read_text_or_empty(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def _is_mobile_control_text(text: str, bot_username: str | None) -> bool:
+    """Return True when text is a Telegram control, not provider input."""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if stripped.startswith("/"):
+        return True
+    return is_contextual_reply_keyboard_label(stripped) or is_quick_command(stripped, bot_username)
+
+
+def _bot_ductor_text(*blocks: str) -> str:
+    return fmt("**Bot Ductor**", *blocks)
 
 
 def _keyboard_nav_buttons() -> ButtonGrid:
     """Inline shortcuts shown after persistent-keyboard taps."""
     return ButtonGrid(
         rows=[
-            [Button("Control Panel", "qk:cmd:control"), Button("Files", "qk:cmd:files")],
+            [Button("Control Panel", "qk:cmd:control"), Button("Automation", "qk:cmd:automation")],
+            [Button("Commands", "qk:cmd:commands"), Button("Files", "qk:cmd:files")],
+            [Button("Activity", "qk:cmd:activity"), Button("Tasks", "qk:cmd:tasks")],
             [Button("Active", "qk:cmd:active"), Button("Terminal", "qk:cmd:terminal")],
             [Button("Repo", "qk:cmd:repo"), Button("Attach", "qk:cmd:attach")],
-            [Button("Session", "qk:cmd:session"), Button("Sessions", "qk:cmd:sessions")],
+            [Button("Session Task", "qk:cmd:session"), Button("Response", "qk:cmd:response")],
+            [Button("Session List", "qk:cmd:sessions")],
             [Button("New Chat", "qk:new:confirm"), Button("/stop_all", "qk:stopall:confirm")],
         ]
     )
@@ -191,11 +302,26 @@ def _button_grid(*rows: tuple[tuple[str, str], ...]) -> ButtonGrid:
     return ButtonGrid(rows=[[Button(text, data) for text, data in row] for row in rows])
 
 
+_COMMAND_PALETTE_BUTTON_ROWS: tuple[tuple[tuple[str, str], ...], ...] = (
+    (("Control", "qk:cmd:control"), ("Status", "qk:cmd:status")),
+    (("Automation", "qk:cmd:automation"), ("Tasks", "qk:cmd:tasks")),
+    (("Repo", "qk:cmd:repo"), ("Model", "qk:cmd:model")),
+    (("Response", "qk:cmd:response"), ("Session Task", "qk:cmd:session")),
+    (("Files", "qk:cmd:files"), ("Activity", "qk:cmd:activity")),
+    (("Active", "qk:cmd:active"), ("Cron", "qk:cmd:cron")),
+    (("Attach", "qk:cmd:attach"), ("Terminal", "qk:cmd:terminal")),
+    (("Session List", "qk:cmd:sessions"),),
+    (("New Chat", "qk:new:confirm"),),
+    (("/stop_all", "qk:stopall:confirm"),),
+)
+
+
 _COMMAND_BUTTON_ROWS: dict[str, tuple[tuple[tuple[str, str], ...], ...]] = {
     "control": (
         (("Show Diff", "df:summary"), ("Files", "qk:cmd:files")),
         (("Active Runs", "qk:cmd:active"), ("Terminal", "qk:cmd:terminal")),
-        (("Activity", "qk:cmd:activity"), ("Refresh", "ctl:refresh")),
+        (("Commands", "qk:cmd:commands"), ("Activity", "qk:cmd:activity")),
+        (("Refresh", "ctl:refresh"),),
     ),
     "files": (
         (("Show Diff", "df:summary"), ("Refresh", "fls:refresh")),
@@ -205,16 +331,20 @@ _COMMAND_BUTTON_ROWS: dict[str, tuple[tuple[tuple[str, str], ...], ...]] = {
         (("Refresh", "act:refresh"), ("Active Runs", "qk:cmd:active")),
         (("Files", "qk:cmd:files"), ("Control Panel", "qk:cmd:control")),
     ),
+    "automation": (
+        (("Avvia lavoro ora", "tnew:task"),),
+        (("Programma a orario", "tnew:cron"), ("Ripeti ogni N min", "tnew:loop")),
+        (("Webhook -> messaggio in chat", "tnew:webhook_wake"),),
+        (("Webhook -> lavoro separato", "tnew:webhook_task"),),
+        (("Vedi lavori", "qk:cmd:tasks"), ("Gestisci orari", "qk:cmd:cron")),
+    ),
     "status": (
         (("Attach Center", "qk:cmd:attach"), ("Open Windows", "qk:cmd:terminal")),
         (("Active Runs", "qk:cmd:active"), ("Session Tools", "qk:cmd:session")),
         (("Repo", "qk:cmd:repo"), ("Model", "qk:cmd:model")),
     ),
-    "help": (
-        (("Status", "qk:cmd:status"), ("Repo", "qk:cmd:repo")),
-        (("Attach Center", "qk:cmd:attach"), ("Open Windows", "qk:cmd:terminal")),
-        (("Session Tools", "qk:cmd:session"), ("Model", "qk:cmd:model")),
-    ),
+    "commands": _COMMAND_PALETTE_BUTTON_ROWS,
+    "help": _COMMAND_PALETTE_BUTTON_ROWS,
     "session": (
         (("Sessions", "qk:cmd:sessions"), ("Active Runs", "qk:cmd:active")),
         (("Attach Center", "qk:cmd:attach"), ("Status", "qk:cmd:status")),
@@ -248,6 +378,20 @@ _COMMAND_BUTTON_ROWS: dict[str, tuple[tuple[tuple[str, str], ...], ...]] = {
         (("Status", "qk:cmd:status"), ("New Chat", "qk:new:confirm")),
         (("Attach Center", "qk:cmd:attach"), ("Session Tools", "qk:cmd:session")),
     ),
+    "response": (
+        (("Status", "qk:cmd:status"), ("Commands", "qk:cmd:commands")),
+        (("Session Tools", "qk:cmd:session"), ("Model", "qk:cmd:model")),
+    ),
+    "tasks": (
+        (("Automation", "qk:cmd:automation"), ("Refresh Tasks", "qk:cmd:tasks")),
+        (("Cron", "qk:cmd:cron"), ("Active Runs", "qk:cmd:active")),
+        (("Commands", "qk:cmd:commands"),),
+    ),
+    "cron": (
+        (("Automation", "qk:cmd:automation"), ("Tasks", "qk:cmd:tasks")),
+        (("Commands", "qk:cmd:commands"),),
+        (("Status", "qk:cmd:status"), ("Active Runs", "qk:cmd:active")),
+    ),
 }
 
 
@@ -272,21 +416,90 @@ def _result_buttons_or_nav(command: str, buttons: ButtonGrid | None) -> ButtonGr
     return _keyboard_command_buttons(command, buttons)
 
 
+def _post_run_buttons(
+    changes: ChangedFiles,
+    *,
+    follow_up: bool,
+    harness_status: HarnessStatus | None = None,
+    auto_continue_enabled: bool = False,
+) -> ButtonGrid:
+    if not follow_up:
+        return ButtonGrid(
+            rows=[
+                [Button("Show Diff", "df:summary"), Button("Files", "qk:cmd:files")],
+                [Button("Control Panel", "qk:cmd:control")],
+            ]
+        )
+
+    rows: list[list[Button]] = []
+    if changes.is_git_repo and changes.count > 0:
+        rows.append([Button("Show Diff", "df:summary")])
+    continue_allowed = _harness_status_allows_continue(harness_status)
+    if follow_up and continue_allowed:
+        auto_label = "Auto continua OFF" if auto_continue_enabled else "Auto continua ON"
+        auto_data = "acn:off" if auto_continue_enabled else "acn:on"
+        rows.append(
+            [
+                Button("Continua ora", f"{_POST_RUN_PREFIX}continue"),
+                Button(auto_label, auto_data),
+            ]
+        )
+    elif follow_up:
+        auto_label = "Auto continua OFF" if auto_continue_enabled else "Auto continua ON"
+        auto_data = "acn:off" if auto_continue_enabled else "acn:on"
+        rows.append([Button(auto_label, auto_data), Button("Imposta automazioni", "qk:cmd:automation")])
+    rows.extend(
+        [
+            [Button("Files", "qk:cmd:files"), Button("Control Panel", "qk:cmd:control")],
+            [Button("Dismiss", f"{_POST_RUN_PREFIX}dismiss")],
+        ]
+    )
+    return ButtonGrid(rows=rows)
+
+
+def _harness_status_allows_continue(status: HarnessStatus | None) -> bool:
+    if status is None:
+        return True
+    return status.code in _AUTO_CONTINUE_STATUSES
+
+
+def _harness_status_text(status: HarnessStatus | None) -> str:
+    if status is None:
+        return ""
+    actions = {
+        "COMPLETATO": "Azione: puoi procedere con la prossima azione consigliata; Auto continua puo avviare il prossimo ciclo se attiva.",
+        "CICLO COMPLETATO": "Azione: puoi premere Continua ora se vuoi il prossimo ciclo consigliato.",
+        "PIANO PRONTO": "Azione: approva o correggi il piano scrivendo in chat. Non parte nulla da solo.",
+        "ANALISI COMPLETATA": "Azione: puoi procedere con la priorita individuata; Auto continua puo avviare il prossimo ciclo se attiva.",
+        "VERIFICA NECESSARIA": "Azione: esegui o conferma i controlli indicati prima di continuare.",
+        "RISCHIO RILEVATO": "Azione: riduci il perimetro o riformula la richiesta.",
+        "BLOCCATO": "Azione: serve una decisione; rispondi in chat.",
+        "SESSIONE CHIUSA": "Azione: sessione chiusa; usa il comando di ripresa se vuoi riaprire.",
+    }
+    action = actions.get(status.code, "Azione: leggi lo stato e decidi il prossimo messaggio.")
+    return fmt(f"Stato Codex: `{status.code}`", action)
+
+
 def _keyboard_command_title(command: str) -> str:
     key = command.removeprefix("/")
     return {
         "active": "Active runs",
         "attach": "Attach center",
         "activity": "Activity",
+        "automation": "Automation Center",
+        "commands": "Command palette",
         "control": "Control Panel",
         "detach": "Detach session",
         "files": "Files changed",
-        "help": "Help menu",
+        "help": "Command palette",
         "model": "Model picker",
+        "response": "Response profiles",
         "repo": "Repository controls",
         "sessions": "Session manager",
         "status": "Status panel",
         "terminal": "Windows terminal",
+        "tasks": "Task center",
+        "cron": "Cron triggers",
     }.get(key, command)
 
 
@@ -295,16 +508,21 @@ def _keyboard_next_tip(command: str) -> str:
     return {
         "active": "Open a listed run, stop work if needed, or go back to Status.",
         "activity": "Refresh the feed, inspect active runs, or return to Control Panel.",
+        "automation": "Crea messaggi automatici futuri o lavori separati. Non continua la chat attuale.",
         "attach": "Use a session action, preview before converting, or open Windows Terminal.",
         "control": "Use the primary action, inspect files/diff, or type a prompt normally.",
         "detach": "Reattach from Attach Center, or continue detached.",
         "files": "Review changed files, open a diff, or refresh before continuing.",
-        "help": "Pick a command from the buttons, or type a prompt directly.",
+        "commands": "Tap a command button, or type any slash command manually.",
+        "help": "Tap a command button, or type any slash command manually.",
         "model": "Pick a model button; state changes are blocked while a run is busy.",
+        "response": "Pick how the agent should shape its replies in this chat/topic.",
         "repo": "Select a repo button, then attach/open a session in that repo.",
         "sessions": "Manage named sessions, or start one from Session Tools.",
         "status": "Use the buttons below for the next action; type a prompt to continue.",
         "terminal": "Use the existing Windows terminal or open Attach Center if it is stale.",
+        "tasks": "Un lavoro e separato dalla chat attuale. Aggiorna lo stato o apri Automazioni.",
+        "cron": "Gestisci gli orari, poi torna a Lavori o Comandi.",
     }.get(key, "Choose a next action from the buttons, or type a prompt.")
 
 
@@ -459,6 +677,8 @@ class TelegramBot:
         self._topic_names = TopicNameCache()
         self._lock_pool = lock_pool or LockPool()
         self._bus = bus or MessageBus(lock_pool=self._lock_pool)
+        self._task_setup_pending: dict[tuple[int, int | None], TaskSetupWizard] = {}
+        self._plan_mode_pending: dict[tuple[Hashable, ...], _PlanModeDraft] = {}
 
         from ductor_bot.messenger.telegram.transport import TelegramTransport
 
@@ -470,6 +690,7 @@ class TelegramBot:
         self._sequential.set_interrupt_handler(self._on_interrupt)
         self._sequential.set_abort_handler(self._on_abort)
         self._sequential.set_abort_all_handler(self._on_abort_all)
+        self._sequential.set_pending_input_handler(self._on_pending_user_input_message)
         self._sequential.set_quick_command_handler(self._on_quick_command)
         on_rejected = self._on_group_rejected
         auth = AuthMiddleware(allowed, allowed_group_ids=allowed_groups, on_rejected=on_rejected)
@@ -561,6 +782,30 @@ class TelegramBot:
         for uid in self._config.allowed_user_ids:
             await send_rich(self._bot, uid, text, opts)
 
+    async def _refresh_quick_keyboard_if_needed(self, *, commands_updated: bool) -> None:
+        """Push the persistent Telegram keyboard when its schema changes."""
+        if self._orchestrator is None or not self._config.allowed_user_ids:
+            return
+        marker = self._orch.paths.ductor_home / "telegram-keyboard-version"
+        current = await asyncio.to_thread(_read_text_or_empty, marker)
+        if current.strip() == _REPLY_KEYBOARD_SCHEMA_VERSION and not commands_updated:
+            return
+        opts = SendRichOpts(reply_keyboard=build_main_reply_keyboard())
+        for uid in self._config.allowed_user_ids:
+            await send_rich(
+                self._bot,
+                uid,
+                "Command menu updated. Use Commands or /commands to open the full command palette.",
+                opts,
+            )
+        from ductor_bot.infra.atomic_io import atomic_text_save
+
+        await asyncio.to_thread(
+            atomic_text_save,
+            marker,
+            _REPLY_KEYBOARD_SCHEMA_VERSION + "\n",
+        )
+
     async def notify_startup(self, text: str) -> None:
         """Route startup-lifecycle notifications (#64).
 
@@ -636,6 +881,7 @@ class TelegramBot:
     def _register_handlers(self) -> None:
         r = self._router
         r.message(CommandStart(ignore_case=True))(self._on_start)
+        r.message(Command("commands", ignore_case=True))(self._on_help)
         r.message(Command("help", ignore_case=True))(self._on_help)
         r.message(Command("info", ignore_case=True))(self._on_info)
         r.message(Command("stop_all", ignore_case=True))(self._on_stop_all)
@@ -1002,27 +1248,34 @@ class TelegramBot:
         await self._send_join_notification(message.chat.id)
 
     async def _on_help(self, message: Message) -> None:
-        """Handle /help: show command reference."""
+        """Handle /help and /commands: show command palette."""
         if self._is_for_others(message):
             return
         if self._config.group_mention_only and not self._is_addressed(message):
             return
         key = get_session_key(message)
+        resp = await self._command_palette_response(key)
         await send_rich(
             self._bot,
             message.chat.id,
-            await self._keyboard_panel_text(
-                key,
-                title="Help menu",
-                body=_build_help_text(),
-                next_tip=_keyboard_next_tip("/help"),
-            ),
+            resp.text,
             SendRichOpts(
                 reply_to_message_id=message.message_id,
-                reply_markup=button_grid_to_markup(_keyboard_command_buttons("/help")),
+                reply_markup=button_grid_to_markup(resp.buttons),
                 reply_keyboard=await self._reply_keyboard_for_key(key),
                 thread_id=get_thread_id(message),
             ),
+        )
+
+    async def _command_palette_response(self, key: SessionKey) -> SelectorResponse:
+        return SelectorResponse(
+            await self._keyboard_panel_text(
+                key,
+                title="Command palette",
+                body=_build_help_text(),
+                next_tip=_keyboard_next_tip("/commands"),
+            ),
+            _keyboard_command_buttons("/commands"),
         )
 
     async def _on_agent_commands(self, message: Message) -> None:
@@ -1135,7 +1388,7 @@ class TelegramBot:
             message=message,
         )
 
-    async def _dispatch_direct_command(
+    async def _dispatch_direct_command(  # noqa: PLR0911
         self,
         chat_id: int,
         message: Message,
@@ -1147,6 +1400,15 @@ class TelegramBot:
             return True
         if text_lower.startswith("/leave"):
             await self._handle_leave(chat_id, message)
+            return True
+        if text_lower.startswith(("/commands", "/help")):
+            await self._on_help(message)
+            return True
+        if text_lower.startswith("/agent_commands"):
+            await self._on_agent_commands(message)
+            return True
+        if text_lower.startswith("/info"):
+            await self._on_info(message)
             return True
         if text_lower.startswith("/showfiles") and self._orchestrator is not None:
             await self._on_showfiles(message)
@@ -1185,6 +1447,14 @@ class TelegramBot:
         raw_busy = self._orch.is_chat_busy(key.chat_id, key.topic_id)
         busy = raw_busy if isinstance(raw_busy, bool) else False
         return self._sequential.get_lock(key.lock_key).locked() or busy
+
+    def _clear_task_setup_pending_for_navigation(self, key: SessionKey) -> bool:
+        """Cancel stale setup when the user leaves the setup flow via controls."""
+        previous = self._task_setup_pending.pop(key.lock_key, None)
+        if previous is None:
+            return False
+        logger.info("Task setup cancelled by navigation kind=%s", previous)
+        return True
 
     async def _send_stale_keyboard_action(self, key: SessionKey, message: Message) -> None:
         await send_rich(
@@ -1263,12 +1533,13 @@ class TelegramBot:
             return False
 
         text_lower = (message.text or "").strip().lower()
+        key = get_session_key(message)
+        self._clear_task_setup_pending_for_navigation(key)
         direct = await self._dispatch_direct_command(chat_id, message, text_lower)
         orch = self._orchestrator
         if direct is not None or orch is None:
             return direct or False
 
-        key = get_session_key(message)
         contextual_handled = await self._handle_contextual_quick_label(key, message)
         if contextual_handled is not None:
             return contextual_handled
@@ -1584,6 +1855,11 @@ class TelegramBot:
         chat_id = msg.chat.id
         key = get_session_key(msg)
         thread_id = get_thread_id(msg)
+        resolved_data = resolve_callback_data(data)
+        if resolved_data is None:
+            await self._handle_unknown_callback(key, msg.message_id, data, thread_id=thread_id)
+            return
+        data = resolved_data
         set_log_context(operation="cb", chat_id=chat_id)
         logger.info("Callback data=%s", data[:40])
         self._record_mobile_activity(key, kind="callback", status="started", title=data[:80])
@@ -1594,15 +1870,19 @@ class TelegramBot:
             display_label = get_welcome_button_label(data) or data
             resolved = resolve_welcome_callback(data)
             if not resolved:
+                await self._handle_unknown_callback(key, msg.message_id, data, thread_id=thread_id)
                 return
             data = resolved
 
-        if await self._route_special_callback(key, msg.message_id, data, thread_id=thread_id):
+        if await self._handle_user_input_callback(key, msg.message_id, data, msg):
+            return
+
+        if await self._route_special_callback(key, msg, data, thread_id=thread_id):
             return
 
         answer = parse_answer_callback(data)
         if answer is None:
-            await self._handle_unknown_callback(key, msg.message_id, data)
+            await self._handle_unknown_callback(key, msg.message_id, data, thread_id=thread_id)
             return
         display_label = answer
 
@@ -1615,33 +1895,41 @@ class TelegramBot:
                 await self._handle_non_streaming(msg, key, answer, thread_id=thread_id)
 
     async def _route_special_callback(
-        self, key: SessionKey, message_id: int, data: str, *, thread_id: int | None = None
+        self, key: SessionKey, msg: Message, data: str, *, thread_id: int | None = None
     ) -> bool:
         """Handle known callback namespaces. Returns True when handled."""
-        if await self._route_prefix_callback(key, message_id, data, thread_id=thread_id):
-            return True
+        message_id = msg.message_id
+        handled = True
+        if data.startswith(_POST_RUN_PREFIX):
+            await self._handle_post_run_follow_up_callback(key, msg, data, thread_id=thread_id)
+        elif data.startswith("pln:"):
+            await self._handle_plan_mode_callback(key, msg, data, thread_id=thread_id)
+        elif await self._route_prefix_callback(key, message_id, data, msg, thread_id=thread_id):
+            pass
+        else:
+            handled = False
 
         from ductor_bot.orchestrator.selectors.model_selector import is_model_selector_callback
 
-        if is_model_selector_callback(data):
+        if not handled and is_model_selector_callback(data):
             await self._handle_model_selector(key, message_id, data, thread_id=thread_id)
-            return True
+            handled = True
 
         from ductor_bot.orchestrator.selectors.cron_selector import is_cron_selector_callback
 
-        if is_cron_selector_callback(data):
+        if not handled and is_cron_selector_callback(data):
             await self._handle_cron_selector(key, message_id, data, thread_id=thread_id)
-            return True
+            handled = True
 
-        if is_file_browser_callback(data):
+        if not handled and is_file_browser_callback(data):
             await self._handle_file_browser(key, message_id, data, thread_id=thread_id)
-            return True
+            handled = True
 
-        if data.startswith("/"):
+        if not handled and data.startswith("/"):
             await self._handle_slash_callback(key, message_id, data, thread_id=thread_id)
-            return True
+            handled = True
 
-        return False
+        return handled
 
     async def _handle_slash_callback(
         self,
@@ -1652,6 +1940,7 @@ class TelegramBot:
         thread_id: int | None = None,
     ) -> None:
         command = data.strip().split(None, 1)[0].removeprefix("/")
+        self._clear_task_setup_pending_for_navigation(key)
         if command == "new":
             await self._handle_keyboard_quick_callback(
                 key,
@@ -1667,8 +1956,11 @@ class TelegramBot:
         key: SessionKey,
         message_id: int,
         data: str,
+        *,
+        thread_id: int | None = None,
     ) -> None:
         logger.warning("Ignoring unknown callback data=%s", data[:80])
+        spec = ux_state_spec(TelegramUxState.EXPIRED)
         await edit_selector_response(
             self._bot,
             key.chat_id,
@@ -1676,19 +1968,298 @@ class TelegramBot:
             SelectorResponse(
                 await self._keyboard_panel_text(
                     key,
-                    title="Button expired",
-                    body="This button is no longer available. No prompt was sent to the provider.",
-                    next_tip="Use the current controls below, or type a prompt normally.",
+                    title=spec.title,
+                    body=spec.body,
+                    next_tip=spec.next_tip,
+                ),
+                _keyboard_nav_buttons(),
+            ),
+            thread_id=thread_id,
+        )
+
+    async def _handle_post_run_follow_up_callback(
+        self,
+        key: SessionKey,
+        msg: Message,
+        data: str,
+        *,
+        thread_id: int | None = None,
+    ) -> None:
+        action = data[len(_POST_RUN_PREFIX) :]
+        if action == "dismiss":
+            await edit_selector_response(
+                self._bot,
+                key.chat_id,
+                msg.message_id,
+                SelectorResponse(
+                    await self._keyboard_panel_text(
+                        key,
+                        title="Next step dismissed",
+                        body="No prompt was sent to the provider.",
+                        next_tip="Use the controls below, or type a prompt normally.",
+                    ),
+                    _keyboard_nav_buttons(),
+                ),
+            )
+            return
+
+        if action == "continue":
+            if self._state_change_blocked(key):
+                await self._send_busy_state_change_callback(key, thread_id=thread_id)
+                return
+            await edit_selector_response(
+                self._bot,
+                key.chat_id,
+                msg.message_id,
+                SelectorResponse(
+                    await self._keyboard_panel_text(
+                        key,
+                        title="Continuare questa chat?",
+                        body="Invia un messaggio di continuazione strutturato che deve rispettare il protocollo del progetto attivo.",
+                        next_tip="Conferma solo se vuoi un tentativo sicuro di continuazione.",
+                    ),
+                        ButtonGrid(
+                            rows=[
+                                [
+                                    Button("Continua in sicurezza", f"{_POST_RUN_PREFIX}continue:yes"),
+                                    Button("Annulla", f"{_POST_RUN_PREFIX}dismiss"),
+                                ],
+                            [Button("Imposta automazioni", "qk:cmd:automation"), Button("Control Panel", "qk:cmd:control")],
+                        ]
+                    ),
+                ),
+            )
+            return
+
+        if action == "continue:yes":
+            if self._state_change_blocked(key):
+                await self._send_busy_state_change_callback(key, thread_id=thread_id)
+                return
+            await edit_selector_response(
+                self._bot,
+                key.chat_id,
+                msg.message_id,
+                SelectorResponse(
+                    await self._keyboard_panel_text(
+                        key,
+                        title="Continuing",
+                        body="Sent a structured continue prompt to the provider.",
+                        next_tip="Wait for the agent response before starting another run.",
+                    ),
+                    _keyboard_nav_buttons(),
+                ),
+            )
+            async with self._sequential.get_lock(key.lock_key):
+                if self._config.streaming.enabled:
+                    await self._handle_streaming(
+                        msg,
+                        key,
+                        _POST_RUN_CONTINUE_PROMPT,
+                        thread_id=thread_id,
+                    )
+                else:
+                    await self._handle_non_streaming(
+                        msg,
+                        key,
+                        _POST_RUN_CONTINUE_PROMPT,
+                        thread_id=thread_id,
+                    )
+            return
+
+        await self._handle_unknown_callback(key, msg.message_id, data, thread_id=thread_id)
+
+    async def _handle_plan_mode_message(self, message: Message, key: SessionKey, text: str) -> bool:
+        if not text.strip().startswith("/plan"):
+            return False
+        session = await self._orch._sessions.get_active(key)
+        token = secrets.token_urlsafe(12)
+        draft = _PlanModeDraft(
+            token=token,
+            text=text,
+            scope_id=str(getattr(session, "scope_id", "")) if session is not None else "",
+            repo_path=str(getattr(session, "repo_path", "")) if session is not None else "",
+            repo_id=str(getattr(session, "repo_id", "")) if session is not None else "",
+            provider_session_id=str(getattr(session, "session_id", "")) if session is not None else "",
+        )
+        self._plan_mode_pending[key.lock_key] = draft
+        await send_rich(
+            self._bot,
+            key.chat_id,
+            await self._keyboard_panel_text(
+                key,
+                title="Plan draft ready",
+                body="Approve explicitly to execute this plan in the current scope. If the repo/session changes, approval expires.",
+                next_tip="Approve only from this chat/topic after reviewing the scope context.",
+            ),
+            SendRichOpts(
+                reply_to_message_id=message.message_id,
+                reply_markup=button_grid_to_markup(
+                    ButtonGrid(
+                        rows=[
+                            [
+                                Button("Approve plan", encode_callback_data(f"pln:approve:{token}")),
+                                Button("Cancel", encode_callback_data(f"pln:reject:{token}")),
+                            ]
+                        ]
+                    )
+                ),
+                thread_id=get_thread_id(message),
+            ),
+        )
+        return True
+
+    async def _handle_plan_mode_callback(
+        self,
+        key: SessionKey,
+        msg: Message,
+        data: str,
+        *,
+        thread_id: int | None = None,
+    ) -> None:
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            await self._handle_expired_plan_mode_callback(key, msg.message_id, thread_id=thread_id)
+            return
+        action, token = parts[1], parts[2]
+        draft = self._plan_mode_pending.get(key.lock_key)
+        if draft is None or draft.token != token or not await self._plan_mode_draft_matches(key, draft):
+            self._plan_mode_pending.pop(key.lock_key, None)
+            await self._handle_expired_plan_mode_callback(key, msg.message_id, thread_id=thread_id)
+            return
+        self._plan_mode_pending.pop(key.lock_key, None)
+        if action == "reject":
+            await edit_selector_response(
+                self._bot,
+                key.chat_id,
+                msg.message_id,
+                SelectorResponse(
+                    await self._keyboard_panel_text(
+                        key,
+                        title="Plan cancelled",
+                        body="No prompt was sent to the provider.",
+                        next_tip="Type a new /plan command when ready.",
+                    ),
+                    _keyboard_nav_buttons(),
+                ),
+                thread_id=thread_id,
+            )
+            return
+        if action != "approve":
+            await self._handle_expired_plan_mode_callback(key, msg.message_id, thread_id=thread_id)
+            return
+        await edit_selector_response(
+            self._bot,
+            key.chat_id,
+            msg.message_id,
+            SelectorResponse(
+                await self._keyboard_panel_text(
+                    key,
+                    title="Plan approved",
+                    body="Executing the approved plan in this scope.",
+                    next_tip="Wait for the agent response before starting another run.",
+                ),
+                _keyboard_nav_buttons(),
+            ),
+            thread_id=thread_id,
+        )
+        async with self._sequential.get_lock(key.lock_key):
+            if self._config.streaming.enabled:
+                await self._handle_streaming(msg, key, draft.text, thread_id=thread_id)
+            else:
+                await self._handle_non_streaming(msg, key, draft.text, thread_id=thread_id)
+
+    async def _plan_mode_draft_matches(self, key: SessionKey, draft: _PlanModeDraft) -> bool:
+        session = await self._orch._sessions.get_active(key)
+        return bool(
+            session is not None
+            and str(getattr(session, "scope_id", "")) == draft.scope_id
+            and str(getattr(session, "repo_path", "")) == draft.repo_path
+            and str(getattr(session, "repo_id", "")) == draft.repo_id
+            and str(getattr(session, "session_id", "")) == draft.provider_session_id
+        )
+
+    async def _handle_expired_plan_mode_callback(
+        self,
+        key: SessionKey,
+        message_id: int,
+        *,
+        thread_id: int | None = None,
+    ) -> None:
+        await edit_selector_response(
+            self._bot,
+            key.chat_id,
+            message_id,
+            SelectorResponse(
+                await self._keyboard_panel_text(
+                    key,
+                    title="Plan approval expired",
+                    body="No prompt was sent. Create a fresh /plan draft for the current scope.",
+                    next_tip="This prevents stale or cross-topic approvals from running in the wrong repo/session.",
+                ),
+                _keyboard_nav_buttons(),
+            ),
+            thread_id=thread_id,
+        )
+
+    async def _handle_user_input_callback(
+        self,
+        key: SessionKey,
+        message_id: int,
+        data: str,
+        msg: Message,
+    ) -> bool:
+        parsed = parse_user_input_callback(data)
+        if parsed is None:
+            return False
+        outcome = get_pending_user_input_registry().answer_option(
+            parsed.token,
+            question_index=parsed.question_index,
+            option_index=parsed.option_index,
+            key=key,
+        )
+        if not outcome.handled:
+            await self._handle_expired_user_input_callback(key, message_id)
+            return True
+        label = "Answer received" if outcome.is_secret else outcome.label
+        await self._mark_button_choice(key.chat_id, msg, label)
+        return True
+
+    async def _handle_expired_user_input_callback(
+        self,
+        key: SessionKey,
+        message_id: int,
+    ) -> None:
+        spec = ux_state_spec(TelegramUxState.EXPIRED)
+        await edit_selector_response(
+            self._bot,
+            key.chat_id,
+            message_id,
+            SelectorResponse(
+                await self._keyboard_panel_text(
+                    key,
+                    title=spec.title,
+                    body="Codex is no longer waiting for this answer. No prompt was sent.",
+                    next_tip=spec.next_tip,
                 ),
                 _keyboard_nav_buttons(),
             ),
         )
 
-    async def _route_prefix_callback(  # noqa: C901, PLR0911
-        self, key: SessionKey, message_id: int, data: str, *, thread_id: int | None = None
+    async def _route_prefix_callback(  # noqa: C901, PLR0911, PLR0912
+        self,
+        key: SessionKey,
+        message_id: int,
+        data: str,
+        msg: Message | None = None,
+        *,
+        thread_id: int | None = None,
     ) -> bool:
         """Handle prefix-based callback namespaces. Returns True when handled."""
         chat_id = key.chat_id
+        if data.startswith(MQ_SEND_NOW_PREFIX):
+            await self._handle_queue_send_now(chat_id, message_id, data)
+            return True
+
         if data.startswith(MQ_PREFIX):
             await self._handle_queue_cancel(chat_id, message_id, data)
             return True
@@ -1701,29 +2272,40 @@ class TelegramBot:
             await self._handle_keyboard_quick_callback(key, message_id, data, thread_id=thread_id)
             return True
 
+        if data.startswith("tnew:"):
+            await self._handle_task_setup_callback(key, message_id, data, thread_id=thread_id)
+            return True
+
+        if data.startswith(_AUTO_CONTINUE_PREFIX):
+            await self._handle_auto_continue_callback(key, message_id, data, msg, thread_id=thread_id)
+            return True
+
         from ductor_bot.orchestrator.selectors.activity_selector import is_activity_callback
         from ductor_bot.orchestrator.selectors.control_panel import is_control_callback
         from ductor_bot.orchestrator.selectors.diff_selector import is_diff_callback
         from ductor_bot.orchestrator.selectors.files_selector import is_files_callback
 
         if is_control_callback(data):
-            await self._handle_control_selector(key, message_id, data)
+            await self._handle_control_selector(key, message_id, data, thread_id=thread_id)
             return True
 
         if is_files_callback(data):
-            await self._handle_files_selector(key, message_id, data)
+            await self._handle_files_selector(key, message_id, data, thread_id=thread_id)
             return True
 
         if is_diff_callback(data):
-            await self._handle_diff_selector(key, message_id, data)
+            await self._handle_diff_selector(key, message_id, data, thread_id=thread_id)
             return True
 
         if is_activity_callback(data):
-            await self._handle_activity_selector(key, message_id, data)
+            await self._handle_activity_selector(key, message_id, data, thread_id=thread_id)
             return True
 
         from ductor_bot.orchestrator.selectors.attach_selector import is_attach_selector_callback
         from ductor_bot.orchestrator.selectors.repo_selector import is_repo_selector_callback
+        from ductor_bot.orchestrator.selectors.response_profile_selector import (
+            is_response_profile_callback,
+        )
         from ductor_bot.orchestrator.selectors.session_selector import is_session_selector_callback
         from ductor_bot.orchestrator.selectors.task_selector import is_task_selector_callback
 
@@ -1733,6 +2315,10 @@ class TelegramBot:
 
         if is_task_selector_callback(data):
             await self._handle_task_selector(key, message_id, data, thread_id=thread_id)
+            return True
+
+        if is_response_profile_callback(data):
+            await self._handle_response_profile_selector(key, message_id, data, thread_id=thread_id)
             return True
 
         if is_attach_selector_callback(data):
@@ -1754,46 +2340,69 @@ class TelegramBot:
         key: SessionKey,
         message_id: int,
         data: str,
+        *,
+        thread_id: int | None = None,
     ) -> None:
         from ductor_bot.orchestrator.selectors.control_panel import handle_control_callback
 
         resp = await handle_control_callback(self._orch, key, data)
-        await edit_selector_response(self._bot, key.chat_id, message_id, resp)
+        await edit_selector_response(self._bot, key.chat_id, message_id, resp, thread_id=thread_id)
 
     async def _handle_files_selector(
         self,
         key: SessionKey,
         message_id: int,
         data: str,
+        *,
+        thread_id: int | None = None,
     ) -> None:
         from ductor_bot.orchestrator.selectors.files_selector import handle_files_callback
 
         resp = await handle_files_callback(self._orch, key, data)
-        await edit_selector_response(self._bot, key.chat_id, message_id, resp)
+        await edit_selector_response(self._bot, key.chat_id, message_id, resp, thread_id=thread_id)
 
     async def _handle_diff_selector(
         self,
         key: SessionKey,
         message_id: int,
         data: str,
+        *,
+        thread_id: int | None = None,
     ) -> None:
         from ductor_bot.orchestrator.selectors.diff_selector import handle_diff_callback
 
         resp = await handle_diff_callback(self._orch, key, data)
-        await edit_selector_response(self._bot, key.chat_id, message_id, resp)
+        await edit_selector_response(self._bot, key.chat_id, message_id, resp, thread_id=thread_id)
 
     async def _handle_activity_selector(
         self,
         key: SessionKey,
         message_id: int,
         data: str,
+        *,
+        thread_id: int | None = None,
     ) -> None:
         from ductor_bot.orchestrator.selectors.activity_selector import handle_activity_callback
 
         resp = await handle_activity_callback(self._orch, key, data)
-        await edit_selector_response(self._bot, key.chat_id, message_id, resp)
+        await edit_selector_response(self._bot, key.chat_id, message_id, resp, thread_id=thread_id)
 
-    async def _handle_keyboard_quick_callback(
+    async def _handle_response_profile_selector(
+        self,
+        key: SessionKey,
+        message_id: int,
+        data: str,
+        *,
+        thread_id: int | None = None,
+    ) -> None:
+        from ductor_bot.orchestrator.selectors.response_profile_selector import (
+            handle_response_profile_callback,
+        )
+
+        resp = await handle_response_profile_callback(self._orch, key, data)
+        await edit_selector_response(self._bot, key.chat_id, message_id, resp, thread_id=thread_id)
+
+    async def _handle_keyboard_quick_callback(  # noqa: PLR0911
         self,
         key: SessionKey,
         message_id: int,
@@ -1802,6 +2411,7 @@ class TelegramBot:
         thread_id: int | None = None,
     ) -> None:
         action = data[len(_QK_PREFIX) :]
+        self._clear_task_setup_pending_for_navigation(key)
         if action == "cancel":
             await edit_selector_response(
                 self._bot,
@@ -1816,6 +2426,7 @@ class TelegramBot:
                     ),
                     _keyboard_command_buttons("/session"),
                 ),
+                thread_id=thread_id,
             )
             return
 
@@ -1834,6 +2445,7 @@ class TelegramBot:
                     ),
                     _confirm_buttons(f"qk:new:yes:{suffix}"),
                 ),
+                thread_id=thread_id,
             )
             return
 
@@ -1851,6 +2463,7 @@ class TelegramBot:
                     ),
                     _confirm_buttons("qk:stopall:yes"),
                 ),
+                thread_id=thread_id,
             )
             return
 
@@ -1877,6 +2490,9 @@ class TelegramBot:
                 action[4:],
                 thread_id=thread_id,
             )
+            return
+
+        await self._handle_unknown_callback(key, message_id, data, thread_id=thread_id)
 
     def _new_target_key_from_action(self, key: SessionKey, action: str) -> SessionKey:
         parts = action.split(":", 2)
@@ -1917,6 +2533,7 @@ class TelegramBot:
                 ),
                 _keyboard_nav_buttons(),
             ),
+            thread_id=thread_id,
         )
         await self._push_contextual_reply_keyboard(key, thread_id=thread_id)
 
@@ -1948,6 +2565,7 @@ class TelegramBot:
                 ),
                 _keyboard_command_buttons("/attach"),
             ),
+            thread_id=thread_id,
         )
         await self._push_contextual_reply_keyboard(key, thread_id=thread_id)
 
@@ -1975,6 +2593,7 @@ class TelegramBot:
                 ),
                 _keyboard_nav_buttons(),
             ),
+            thread_id=thread_id,
         )
         await self._push_contextual_reply_keyboard(key, thread_id=thread_id)
 
@@ -1986,6 +2605,12 @@ class TelegramBot:
         *,
         thread_id: int | None = None,
     ) -> None:
+        if command in {"commands", "help"}:
+            resp = await self._command_palette_response(key)
+            await edit_selector_response(self._bot, key.chat_id, message_id, resp, thread_id=thread_id)
+            await self._push_contextual_reply_keyboard(key, thread_id=thread_id)
+            return
+
         if command == "session":
             active_session = await self._orch._sessions.get_active(key)
             await edit_selector_response(
@@ -2004,6 +2629,7 @@ class TelegramBot:
                     ),
                     _keyboard_command_buttons("/session"),
                 ),
+                thread_id=thread_id,
             )
             return
 
@@ -2021,6 +2647,7 @@ class TelegramBot:
                     ),
                     _confirm_buttons("qk:detach:yes"),
                 ),
+                thread_id=thread_id,
             )
             return
 
@@ -2049,6 +2676,7 @@ class TelegramBot:
                 ),
                 _result_buttons_or_nav(command_text, result.buttons),
             ),
+            thread_id=thread_id,
         )
         if command in {"detach", "repo", "terminal"}:
             await self._push_contextual_reply_keyboard(key, thread_id=thread_id)
@@ -2082,7 +2710,7 @@ class TelegramBot:
                 resp = await handle_model_callback(self._orch, key, data)
         else:
             resp = await handle_model_callback(self._orch, key, data)
-        await edit_selector_response(self._bot, key.chat_id, message_id, resp)
+        await edit_selector_response(self._bot, key.chat_id, message_id, resp, thread_id=thread_id)
         if _model_callback_needs_lock(data):
             await self._push_contextual_reply_keyboard(key, thread_id=thread_id)
 
@@ -2106,7 +2734,7 @@ class TelegramBot:
                 resp = await handle_cron_callback(self._orch, data)
         else:
             resp = await handle_cron_callback(self._orch, data)
-        await edit_selector_response(self._bot, key.chat_id, message_id, resp)
+        await edit_selector_response(self._bot, key.chat_id, message_id, resp, thread_id=thread_id)
 
     async def _handle_session_selector(
         self,
@@ -2129,7 +2757,7 @@ class TelegramBot:
                 await self._clear_ended_named_attachment(key, data)
         else:
             resp = await handle_session_callback(self._orch, key.chat_id, data)
-        await edit_selector_response(self._bot, key.chat_id, message_id, resp)
+        await edit_selector_response(self._bot, key.chat_id, message_id, resp, thread_id=thread_id)
         if _session_callback_updates_keyboard(data):
             await self._push_contextual_reply_keyboard(key, thread_id=thread_id)
 
@@ -2167,7 +2795,7 @@ class TelegramBot:
                 resp = await handle_task_callback(hub, key.chat_id, data)
         else:
             resp = await handle_task_callback(hub, key.chat_id, data)
-        await edit_selector_response(self._bot, key.chat_id, message_id, resp)
+        await edit_selector_response(self._bot, key.chat_id, message_id, resp, thread_id=thread_id)
         if _task_callback_updates_keyboard(data):
             await self._push_contextual_reply_keyboard(key, thread_id=thread_id)
 
@@ -2180,7 +2808,30 @@ class TelegramBot:
         thread_id: int | None = None,
     ) -> None:
         """Handle repo selector wizard by editing the message in-place."""
-        from ductor_bot.orchestrator.selectors.repo_selector import handle_repo_callback
+        from ductor_bot.orchestrator.selectors.repo_selector import (
+            handle_repo_callback,
+            repo_switch_guard_response_for_name,
+        )
+
+        callback_data = f"rsc:s:{data[len('rsc:confirm_s:') :]}" if data.startswith("rsc:confirm_s:") else data
+        repo_select_data = callback_data if callback_data.startswith("rsc:s:") else ""
+        if repo_select_data:
+            repo_name = repo_select_data[len("rsc:s:") :]
+            guard = await repo_switch_guard_response_for_name(
+                self._orch,
+                key,
+                repo_name,
+                has_queued_prompt=self._sequential.has_pending_for_key(key.lock_key),
+            )
+            if guard is not None:
+                await edit_selector_response(
+                    self._bot,
+                    key.chat_id,
+                    message_id,
+                    guard,
+                    thread_id=thread_id,
+                )
+                return
 
         if data.startswith("rsc:s:") and await self._repo_switch_needs_confirmation(key, data):
             repo_name = data[len("rsc:s:") :]
@@ -2198,20 +2849,30 @@ class TelegramBot:
                     ),
                     _confirm_buttons(f"rsc:confirm_s:{repo_name}"),
                 ),
+                thread_id=thread_id,
             )
             return
 
-        callback_data = f"rsc:s:{data[len('rsc:confirm_s:') :]}" if data.startswith("rsc:confirm_s:") else data
         if _repo_callback_needs_lock(data):
             lock = self._sequential.get_lock(key.lock_key)
             if self._state_change_blocked(key):
                 await self._send_busy_state_change_callback(key, thread_id=thread_id)
                 return
             async with lock:
-                resp = await handle_repo_callback(self._orch, key, callback_data)
+                resp = await handle_repo_callback(
+                    self._orch,
+                    key,
+                    callback_data,
+                    has_queued_prompt=self._sequential.has_pending_for_key(key.lock_key),
+                )
         else:
-            resp = await handle_repo_callback(self._orch, key, callback_data)
-        await edit_selector_response(self._bot, key.chat_id, message_id, resp)
+            resp = await handle_repo_callback(
+                self._orch,
+                key,
+                callback_data,
+                has_queued_prompt=self._sequential.has_pending_for_key(key.lock_key),
+            )
+        await edit_selector_response(self._bot, key.chat_id, message_id, resp, thread_id=thread_id)
         if _repo_callback_updates_keyboard(data):
             await self._push_contextual_reply_keyboard(key, thread_id=thread_id)
 
@@ -2389,7 +3050,24 @@ class TelegramBot:
             return
         with contextlib.suppress(TelegramAPIError):
             await self._bot.edit_message_text(
-                text="<i>[Message already handled or expired.]</i>",
+                text=queue_expired_html(),
+                chat_id=chat_id,
+                message_id=message_id,
+                parse_mode=ParseMode.HTML,
+                reply_markup=None,
+            )
+
+    async def _handle_queue_send_now(self, chat_id: int, message_id: int, data: str) -> None:
+        """Handle a queue promotion callback to send a queued message next."""
+        try:
+            entry_id = int(data[len(MQ_SEND_NOW_PREFIX) :])
+        except (ValueError, IndexError):
+            return
+        if await self._sequential.promote_entry(chat_id, entry_id):
+            return
+        with contextlib.suppress(TelegramAPIError):
+            await self._bot.edit_message_text(
+                text=queue_expired_html(),
                 chat_id=chat_id,
                 message_id=message_id,
                 parse_mode=ParseMode.HTML,
@@ -2409,6 +3087,15 @@ class TelegramBot:
 
         key = get_session_key(message)
         thread_id = get_thread_id(message)
+        if await self._answer_pending_user_input_text(message, key, text):
+            return
+
+        if await self._handle_task_setup_message(message, key, text):
+            return
+
+        if await self._handle_plan_mode_message(message, key, text):
+            return
+
         reply_command = await resolve_contextual_reply_keyboard_action(self._orch, key, text)
         if reply_command is not None:
             await self._handle_reply_keyboard_command(message, key, reply_command)
@@ -2426,6 +3113,360 @@ class TelegramBot:
         else:
             await self._handle_non_streaming(message, key, text, thread_id=thread_id)
 
+    async def _on_pending_user_input_message(self, _chat_id: int, message: Message) -> bool:
+        text = await self._resolve_text(message)
+        if text is None:
+            return False
+        return await self._answer_pending_user_input_text(message, get_session_key(message), text)
+
+    async def _answer_pending_user_input_text(
+        self,
+        message: Message,
+        key: SessionKey,
+        text: str,
+    ) -> bool:
+        registry = get_pending_user_input_registry()
+        if not registry.has_pending_key(key):
+            return False
+        if _is_mobile_control_text(text, self._bot_username):
+            return False
+        outcome = registry.answer_text(key, text)
+        if not outcome.handled:
+            return False
+        await send_rich(
+            self._bot,
+            key.chat_id,
+            "Answer sent to Codex.",
+            SendRichOpts(
+                reply_to_message_id=message.message_id,
+                reply_keyboard=await self._reply_keyboard_for_key(key),
+                thread_id=get_thread_id(message),
+            ),
+        )
+        return True
+
+    async def _handle_task_setup_callback(
+        self,
+        key: SessionKey,
+        message_id: int,
+        data: str,
+        *,
+        thread_id: int | None = None,
+    ) -> None:
+        action = data[len("tnew:") :]
+        if action == "cancel":
+            self._task_setup_pending.pop(key.lock_key, None)
+            await edit_selector_response(
+                self._bot,
+                key.chat_id,
+                message_id,
+                SelectorResponse(
+                    await self._keyboard_panel_text(
+                        key,
+                        title="Configurazione annullata",
+                        body="Non e stato creato nessun lavoro o automatismo.",
+                        next_tip="Apri Lavori per ripartire, oppure scrivi un messaggio normale.",
+                    ),
+                    _keyboard_command_buttons("/tasks"),
+                ),
+            )
+            return
+
+        if action not in {"task", "cron", "loop", "webhook_wake", "webhook_task"}:
+            await self._handle_unknown_callback(key, message_id, data, thread_id=thread_id)
+            return
+
+        if self._state_change_blocked(key):
+            await self._send_busy_state_change_callback(key, thread_id=thread_id)
+            return
+
+        kind = cast("TaskSetupKind", action)
+        wizard = TaskSetupWizard(kind=kind)
+        self._task_setup_pending[key.lock_key] = wizard
+        await edit_selector_response(
+            self._bot,
+            key.chat_id,
+            message_id,
+            SelectorResponse(
+                await self._keyboard_panel_text(
+                    key,
+                    title="Configurazione guidata",
+                    body=wizard_prompt(wizard),
+                    next_tip="Rispondi solo al valore richiesto; poi verra fatta la domanda successiva.",
+                ),
+                ButtonGrid(
+                    rows=[
+                        [Button("Annulla setup", "tnew:cancel"), Button("Lavori", "qk:cmd:tasks")],
+                        [Button("Automazioni", "qk:cmd:automation")],
+                    ]
+                ),
+            ),
+        )
+        await self._push_contextual_reply_keyboard(key, thread_id=thread_id)
+
+    async def _auto_continue_scope_context(  # noqa: PLR0911
+        self,
+        key: SessionKey,
+        *,
+        expected_scope_id: str = "",
+        expected_repo_path: str = "",
+        expected_repo_id: str = "",
+        expected_provider_session_id: str = "",
+    ) -> _AutoContinueScopeContext | None:
+        maybe_session: object = self._orch._sessions.get_active(key)
+        session = await maybe_session if inspect.isawaitable(maybe_session) else maybe_session
+        if session is None:
+            return None
+        if isinstance(session, SessionData):
+            session.refresh_scope_metadata()
+            scope = session.scope_key
+            if expected_scope_id and scope.slug != expected_scope_id:
+                return None
+            if expected_repo_path and scope.repo_path != expected_repo_path.replace("\\", "/").rstrip("/"):
+                return None
+            if expected_repo_id and scope.repo_id != expected_repo_id:
+                return None
+            if expected_provider_session_id and scope.provider_session_id != expected_provider_session_id:
+                return None
+            return _AutoContinueScopeContext(
+                session=session,
+                scope_id=scope.slug,
+                scope_lock_key=scope.lock_key,
+            )
+        return _AutoContinueScopeContext(
+            session=session,
+            scope_id="",
+            scope_lock_key=key.lock_key,
+        )
+
+    async def _handle_auto_continue_callback(
+        self,
+        key: SessionKey,
+        message_id: int,
+        data: str,
+        msg: Message | None = None,
+        *,
+        thread_id: int | None = None,
+    ) -> None:
+        action = data[len(_AUTO_CONTINUE_PREFIX) :]
+        if action not in {"on", "off"}:
+            await self._handle_unknown_callback(key, message_id, data, thread_id=thread_id)
+            return
+        if self._state_change_blocked(key):
+            await self._send_busy_state_change_callback(key, thread_id=thread_id)
+            return
+        enabled = action == "on"
+        await self._orch._sessions.set_auto_continue(key, enabled)
+
+        from ductor_bot.orchestrator.selectors.automation_selector import automation_selector_start
+
+        resp = automation_selector_start(
+            webhooks_enabled=self._orch.config.webhooks.enabled,
+            heartbeat_enabled=self._orch.config.heartbeat.enabled,
+            auto_continue_enabled=enabled,
+            note="Auto continua attiva." if enabled else "Auto continua spenta.",
+        )
+        await edit_selector_response(self._bot, key.chat_id, message_id, resp, thread_id=thread_id)
+        if enabled and msg is not None:
+            await self._start_auto_continue_from_toggle(key, msg, thread_id=thread_id)
+
+    async def _start_auto_continue_from_toggle(
+        self,
+        key: SessionKey,
+        msg: Message,
+        *,
+        thread_id: int | None = None,
+    ) -> None:
+        await asyncio.sleep(0)
+        ctx = await self._auto_continue_scope_context(key)
+        scope_lock_key = ctx.scope_lock_key if ctx is not None else key.lock_key
+        if self._sequential.has_pending_for_key(scope_lock_key):
+            logger.info(
+                "Auto continua immediate start paused: queued user messages chat_id=%s topic_id=%s",
+                key.chat_id,
+                key.topic_id,
+            )
+            await send_rich(
+                self._bot,
+                key.chat_id,
+                _bot_ductor_text(
+                    "**Auto continua in pausa**",
+                    "Ci sono messaggi utente in coda. Li eseguo prima di avviare il ciclo automatico.",
+                ),
+                SendRichOpts(
+                    reply_keyboard=await self._reply_keyboard_for_key(key),
+                    thread_id=thread_id,
+                ),
+            )
+            return
+
+        async with self._sequential.get_lock(scope_lock_key):
+            raw_busy = self._orch.is_chat_busy(key.chat_id, key.topic_id)
+            if isinstance(raw_busy, bool) and raw_busy:
+                await self._send_busy_state_change_callback(key, thread_id=thread_id)
+                return
+            logger.info(
+                "Auto continua immediate start chat_id=%s topic_id=%s",
+                key.chat_id,
+                key.topic_id,
+            )
+            if self._config.streaming.enabled:
+                await self._handle_streaming(msg, key, _POST_RUN_CONTINUE_PROMPT, thread_id=thread_id)
+                return
+            await self._handle_non_streaming(msg, key, _POST_RUN_CONTINUE_PROMPT, thread_id=thread_id)
+
+    async def _handle_task_setup_message(
+        self,
+        message: Message,
+        key: SessionKey,
+        text: str,
+    ) -> bool:
+        wizard = self._task_setup_pending.get(key.lock_key)
+        if wizard is None:
+            return False
+
+        if text.strip().lower() in {"/cancel", "cancel", "annulla"}:
+            self._task_setup_pending.pop(key.lock_key, None)
+            await send_rich(
+                self._bot,
+                key.chat_id,
+                "Configurazione annullata. Non e stato creato nessun lavoro o automatismo.",
+                SendRichOpts(
+                    reply_to_message_id=message.message_id,
+                    reply_keyboard=await self._reply_keyboard_for_key(key),
+                    thread_id=get_thread_id(message),
+                ),
+            )
+            return True
+
+        try:
+            parsed = apply_wizard_answer(wizard, text)
+        except ValueError as exc:
+            await send_rich(
+                self._bot,
+                key.chat_id,
+                fmt("Serve una risposta diversa", SEP, str(exc), SEP, wizard_prompt(wizard)),
+                SendRichOpts(
+                    reply_to_message_id=message.message_id,
+                    reply_keyboard=await self._reply_keyboard_for_key(key),
+                    thread_id=get_thread_id(message),
+                ),
+            )
+            return True
+
+        if parsed is None:
+            logger.info(
+                "Task setup wizard advanced kind=%s step=%d",
+                wizard.kind,
+                wizard.step_index,
+            )
+            await send_rich(
+                self._bot,
+                key.chat_id,
+                wizard_prompt(wizard),
+                SendRichOpts(
+                    reply_to_message_id=message.message_id,
+                    reply_markup=button_grid_to_markup(
+                        ButtonGrid(
+                            rows=[
+                                [Button("Annulla setup", "tnew:cancel"), Button("Automazioni", "qk:cmd:automation")],
+                            ]
+                        )
+                    ),
+                    reply_keyboard=await self._reply_keyboard_for_key(key),
+                    thread_id=get_thread_id(message),
+                ),
+            )
+            return True
+
+        try:
+            created = create_from_setup(
+                self._orch,
+                key,
+                wizard.kind,
+                parsed,
+                message_id=message.message_id,
+                parent_agent=self._agent_name,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._task_setup_pending.pop(key.lock_key, None)
+            logger.warning("Task setup creation failed kind=%s", wizard.kind, exc_info=True)
+            await send_rich(
+                self._bot,
+                key.chat_id,
+                fmt(
+                    "Configurazione fallita",
+                    SEP,
+                    str(exc) or type(exc).__name__,
+                    SEP,
+                    "Non e stato creato nessun lavoro o automatismo. Apri Lavori per ripartire.",
+                ),
+                SendRichOpts(
+                    reply_to_message_id=message.message_id,
+                    reply_keyboard=await self._reply_keyboard_for_key(key),
+                    thread_id=get_thread_id(message),
+                ),
+            )
+            return True
+
+        self._task_setup_pending.pop(key.lock_key, None)
+        self._record_mobile_activity(key, kind="setup", status="completed", title=parsed.name[:80])
+        await send_rich(
+            self._bot,
+            key.chat_id,
+            created,
+            SendRichOpts(
+                reply_to_message_id=message.message_id,
+                reply_markup=button_grid_to_markup(
+                    _keyboard_command_buttons("/automation" if wizard.kind == "loop" else "/tasks")
+                ),
+                reply_keyboard=await self._reply_keyboard_for_key(key),
+                thread_id=get_thread_id(message),
+            ),
+        )
+        if wizard.kind == "loop":
+            await self._start_loop_after_setup(key, parsed)
+        return True
+
+    async def _start_loop_after_setup(self, key: SessionKey, parsed: ParsedTaskSetup) -> None:
+        """Start heartbeat machinery and queue the first loop run without blocking setup."""
+        heartbeat = self._orch._observers.heartbeat
+        if self._orch.config.heartbeat.enabled:
+            if heartbeat.running:
+                heartbeat.refresh_targets()
+            else:
+                await heartbeat.start()
+        task = asyncio.create_task(self._run_loop_once_after_setup(key, parsed))
+        task.add_done_callback(lambda _: None)
+
+    async def _run_loop_once_after_setup(self, key: SessionKey, parsed: ParsedTaskSetup) -> None:
+        """Run the first loop turn shortly after setup so the user gets immediate feedback."""
+        await asyncio.sleep(0.25)
+        try:
+            ack_token = parsed.ack_token or self._orch.config.heartbeat.ack_token
+            text = await self._orch.handle_heartbeat(
+                key,
+                prompt=build_loop_auto_reply_prompt(parsed.prompt, ack_token=ack_token),
+                ack_token=ack_token,
+                ignore_cooldown=True,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("Loop first run failed", exc_info=True)
+            return
+        if not text:
+            return
+        await send_rich(
+            self._bot,
+            key.chat_id,
+            text,
+            SendRichOpts(
+                reply_keyboard=await self._reply_keyboard_for_key(key),
+                thread_id=key.topic_id,
+            ),
+        )
+
     async def _handle_reply_keyboard_command(
         self,
         message: Message,
@@ -2434,6 +3475,7 @@ class TelegramBot:
     ) -> None:
         """Execute a persistent reply-keyboard label as its canonical command."""
         direct_handler = {
+            "/commands": self._on_help,
             "/help": self._on_help,
             "/stop": self._on_stop,
         }.get(command)
@@ -2538,6 +3580,7 @@ class TelegramBot:
             get_git_branch,
             model_indicator,
             repo_indicator,
+            short_id,
         )
 
         if self._orchestrator is None:
@@ -2553,8 +3596,13 @@ class TelegramBot:
         repo = repo_indicator(repo_name, branch) if repo_name else "no repo"
         model = model_indicator(model_name)
         attached = session.attached_label if session is not None and session.attached_label else "none"
+        sid = short_id(session.session_id if session is not None else "")
+        scope = short_id(session.scope_id if session is not None else "")
         state = "busy" if self._orch.is_chat_busy(key.chat_id, key.topic_id) else "ready"
-        return f"Context: `{repo}` · `{model}` · attach `{attached}` · `{state}`"
+        return (
+            f"Context: Scope `{repo}` · `{model}` · sid `{sid}` · scope `{scope}` · "
+            f"attach `{attached}` · `{state}`"
+        )
 
     async def _keyboard_panel_text(
         self,
@@ -2564,7 +3612,7 @@ class TelegramBot:
         body: str,
         next_tip: str,
     ) -> str:
-        return fmt(
+        return _bot_ductor_text(
             f"**{title}**",
             await self._keyboard_context_line(key),
             f"Next: {next_tip}",
@@ -2651,11 +3699,17 @@ class TelegramBot:
         return strip_mention(message.text, self._bot_username)
 
     async def _handle_streaming(
-        self, message: Message, key: SessionKey, text: str, *, thread_id: int | None = None
+        self,
+        message: Message,
+        key: SessionKey,
+        text: str,
+        *,
+        thread_id: int | None = None,
+        auto_continue_depth: int = 0,
     ) -> None:
         """Streaming flow: coalescer -> stream editor -> Telegram."""
         self._record_mobile_activity(key, kind="prompt", status="started", title=text[:80])
-        await run_streaming_message(
+        result_text = await run_streaming_message(
             StreamingDispatch(
                 bot=self._bot,
                 orchestrator=self._orch,
@@ -2670,7 +3724,14 @@ class TelegramBot:
         )
         self._record_mobile_activity(key, kind="run", status="completed", title=text[:80])
         await self._push_contextual_reply_keyboard(key, thread_id=thread_id)
-        await self._send_mobile_run_summary(key, thread_id=thread_id)
+        await self._send_mobile_run_summary(key, thread_id=thread_id, last_response_text=result_text)
+        await self._maybe_auto_continue_after_run(
+            message,
+            key,
+            result_text,
+            thread_id=thread_id,
+            auto_continue_depth=auto_continue_depth,
+        )
 
     async def _handle_non_streaming(
         self,
@@ -2679,6 +3740,7 @@ class TelegramBot:
         text: str,
         *,
         thread_id: int | None = None,
+        auto_continue_depth: int = 0,
     ) -> None:
         """Non-streaming flow: one-shot orchestrator call -> Telegram delivery.
 
@@ -2687,7 +3749,7 @@ class TelegramBot:
         streaming path — MED #10).
         """
         self._record_mobile_activity(key, kind="prompt", status="started", title=text[:80])
-        await run_non_streaming_message(
+        result_text = await run_non_streaming_message(
             NonStreamingDispatch(
                 bot=self._bot,
                 orchestrator=self._orch,
@@ -2701,38 +3763,221 @@ class TelegramBot:
             ),
         )
         self._record_mobile_activity(key, kind="run", status="completed", title=text[:80])
-        await self._send_mobile_run_summary(key, thread_id=thread_id)
+        await self._send_mobile_run_summary(key, thread_id=thread_id, last_response_text=result_text)
+        if reply_to is not None:
+            await self._maybe_auto_continue_after_run(
+                reply_to,
+                key,
+                result_text,
+                thread_id=thread_id,
+                auto_continue_depth=auto_continue_depth,
+            )
+
+    async def _maybe_auto_continue_after_run(  # noqa: PLR0913
+        self,
+        message: Message,
+        key: SessionKey,
+        result_text: str,
+        *,
+        thread_id: int | None = None,
+        auto_continue_depth: int = 0,
+        expected_scope_id: str = "",
+        expected_repo_path: str = "",
+        expected_repo_id: str = "",
+        expected_provider_session_id: str = "",
+    ) -> None:
+        status = extract_harness_status(result_text)
+        ctx = await self._auto_continue_scope_context(
+            key,
+            expected_scope_id=expected_scope_id,
+            expected_repo_path=expected_repo_path,
+            expected_repo_id=expected_repo_id,
+            expected_provider_session_id=expected_provider_session_id,
+        )
+        if ctx is None:
+            logger.info(
+                "Auto continua skipped: scope mismatch chat_id=%s topic_id=%s depth=%s",
+                key.chat_id,
+                key.topic_id,
+                auto_continue_depth,
+            )
+            return
+        if getattr(ctx.session, "auto_continue_enabled", False) is not True:
+            logger.info(
+                "Auto continua skipped: disabled chat_id=%s topic_id=%s depth=%s",
+                key.chat_id,
+                key.topic_id,
+                auto_continue_depth,
+            )
+            return
+        if status is not None and status.code not in _AUTO_CONTINUE_STATUSES:
+            logger.info(
+                "Auto continua skipped: status=%s chat_id=%s topic_id=%s depth=%s",
+                status.code,
+                key.chat_id,
+                key.topic_id,
+                auto_continue_depth,
+            )
+            return
+        await asyncio.sleep(0)
+        if self._sequential.has_pending_for_key(ctx.scope_lock_key):
+            logger.info(
+                "Auto continua paused: queued user messages chat_id=%s topic_id=%s depth=%s",
+                key.chat_id,
+                key.topic_id,
+                auto_continue_depth,
+            )
+            await send_rich(
+                self._bot,
+                key.chat_id,
+                _bot_ductor_text(
+                    "**Auto continua in pausa**",
+                    "Ci sono messaggi utente in coda. Li eseguo prima di avviare un altro ciclo automatico.",
+                ),
+                SendRichOpts(
+                    reply_keyboard=await self._reply_keyboard_for_key(key),
+                    thread_id=thread_id,
+                ),
+            )
+            return
+        raw_busy = self._orch.is_chat_busy(key.chat_id, key.topic_id)
+        if isinstance(raw_busy, bool) and raw_busy:
+            logger.info(
+                "Auto continua paused: chat busy chat_id=%s topic_id=%s depth=%s",
+                key.chat_id,
+                key.topic_id,
+                auto_continue_depth,
+            )
+            await send_rich(
+                self._bot,
+                key.chat_id,
+                _bot_ductor_text(
+                    "**Auto continua in pausa**",
+                    "La chat risulta ancora occupata. Non avvio un altro ciclo automaticamente.",
+                ),
+                SendRichOpts(
+                    reply_keyboard=await self._reply_keyboard_for_key(key),
+                    thread_id=thread_id,
+                ),
+            )
+            return
+
+        next_index = auto_continue_depth + 1
+        if status is None:
+            prompt = _POST_RUN_STATUS_RECOVERY_PROMPT
+            notice = "Non trovo la riga finale STATO. Chiedo a Codex di ripristinare il protocollo e continuare solo se sicuro."
+            logger.info(
+                "Auto continua recovering missing final status chat_id=%s topic_id=%s depth=%s next_depth=%s",
+                key.chat_id,
+                key.topic_id,
+                auto_continue_depth,
+                next_index,
+            )
+        else:
+            prompt = _POST_RUN_CONTINUE_PROMPT
+            notice = f"STATO: {status.code} rilevato. Avvio il prossimo ciclo."
+            logger.info(
+                "Auto continua starting next cycle chat_id=%s topic_id=%s depth=%s next_depth=%s",
+                key.chat_id,
+                key.topic_id,
+                auto_continue_depth,
+                next_index,
+            )
+        await send_rich(
+            self._bot,
+            key.chat_id,
+            _bot_ductor_text(
+                "**Auto continua**",
+                notice,
+            ),
+            SendRichOpts(
+                reply_keyboard=await self._reply_keyboard_for_key(key),
+                thread_id=thread_id,
+            ),
+        )
+        if self._config.streaming.enabled:
+            await self._handle_streaming(
+                message,
+                key,
+                prompt,
+                thread_id=thread_id,
+                auto_continue_depth=next_index,
+            )
+            return
+        await self._handle_non_streaming(
+            message,
+            key,
+            prompt,
+            thread_id=thread_id,
+            auto_continue_depth=next_index,
+        )
 
     async def _send_mobile_run_summary(
         self,
         key: SessionKey,
         *,
         thread_id: int | None = None,
+        last_response_text: str = "",
     ) -> None:
         mobile = getattr(self._config, "mobile_control", None)
         if mobile is not None and not mobile.show_summary_after_run:
             return
+        follow_up = mobile is None or getattr(mobile, "post_run_follow_up", True)
         maybe_session = self._orch._sessions.get_active(key)
         session = await maybe_session if inspect.isawaitable(maybe_session) else None
         repo_path = session.repo_path if session is not None and isinstance(session.repo_path, str) else None
+        context_line = await self._keyboard_context_line(key)
+        auto_continue_enabled = bool(
+            session is not None and getattr(session, "auto_continue_enabled", False) is True
+        )
         changes = get_changed_files(repo_path)
-        if not changes.is_git_repo or changes.count == 0:
+        harness_status = extract_harness_status(last_response_text)
+        status_text = _harness_status_text(harness_status)
+        continue_text = (
+            "Continua ora invia un solo messaggio sicuro in questa chat."
+            if _harness_status_allows_continue(harness_status)
+            else "Continua ora non viene proposta per questo stato: serve prima una decisione o verifica."
+        )
+        if not follow_up and harness_status is None and (not changes.is_git_repo or changes.count == 0):
             return
+        if changes.is_git_repo and changes.count > 0:
+            body = fmt(
+                f"Changed files: {changes.count}",
+                status_text,
+                "Primary: review diff before continuing.",
+                continue_text,
+                "Imposta automazioni crea messaggi futuri, ripetizioni, orari o webhook; non continua questa chat.",
+            )
+        elif changes.is_git_repo:
+            body = fmt(
+                "No changed files detected.",
+                status_text,
+                continue_text,
+                "Imposta automazioni crea messaggi futuri, ripetizioni, orari o webhook; non continua questa chat.",
+            )
+        else:
+            body = fmt(
+                "No git diff available for the active context.",
+                status_text,
+                continue_text,
+                "Imposta automazioni crea messaggi futuri, ripetizioni, orari o webhook; non continua questa chat.",
+            )
+        completed = ux_state_spec(TelegramUxState.COMPLETED)
         await send_rich(
             self._bot,
             key.chat_id,
-            fmt(
-                "**Run completed**",
-                f"Changed files: {changes.count}",
-                "Primary: review diff before continuing.",
+            _bot_ductor_text(
+                f"**{completed.title}**",
+                context_line,
+                body,
             ),
             SendRichOpts(
                 reply_markup=button_grid_to_markup(
-                    ButtonGrid(
-                        rows=[
-                            [Button("Show Diff", "df:summary"), Button("Files", "qk:cmd:files")],
-                            [Button("Control Panel", "qk:cmd:control")],
-                        ]
+                    _post_run_buttons(
+                        changes,
+                        follow_up=follow_up,
+                        harness_status=harness_status,
+                        auto_continue_enabled=auto_continue_enabled,
                     )
                 ),
                 reply_keyboard=await self._reply_keyboard_for_key(key),
@@ -2841,7 +4086,7 @@ class TelegramBot:
 
         await handle_upgrade_callback(self, chat_id, message_id, data, thread_id=thread_id)
 
-    async def _sync_commands(self) -> None:
+    async def _sync_commands(self) -> bool:
         from aiogram.types import (
             BotCommandScopeAllGroupChats,
             BotCommandScopeAllPrivateChats,
@@ -2850,6 +4095,7 @@ class TelegramBot:
 
         desired = _BOT_COMMANDS
         desired_tuples = [(c.command, c.description) for c in desired]
+        updated = False
 
         scopes: list[BotCommandScopeAllPrivateChats | BotCommandScopeAllGroupChats | BotCommandScopeChat | None] = [
             None,
@@ -2879,6 +4125,8 @@ class TelegramBot:
             else:
                 await self._bot.set_my_commands(desired, scope=scope)
                 logger.info("Updated %d bot commands for %s", len(desired), type(scope).__name__)
+            updated = True
+        return updated
 
     async def _watch_restart_marker(self) -> None:
         """Poll for restart-requested marker file."""
