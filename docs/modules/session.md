@@ -24,6 +24,24 @@ Persistence key (`storage_key`) format:
 
 Parsing is backward-compatible (`SessionKey.parse`).
 
+## Execution scope (`ScopeKey`)
+
+`SessionKey` remains the compatibility key for a chat/topic. Multi-session
+runtime paths additionally carry `ScopeKey`, which binds:
+
+- transport
+- chat ID
+- topic ID
+- provider session ID
+- repo path / repo ID
+
+`ScopeKey.slug` is the stable JSON/file/log identifier used by scoped inflight
+recovery, task metadata, foreground limiter state, and Lunel stream mirror files.
+
+Legacy files without scope fields still load safely. When a session is saved
+again, `SessionData.refresh_scope_metadata()` writes current `repo_id` and
+`scope_id` into `sessions.json`.
+
 ## `SessionData` model
 
 Fields:
@@ -34,6 +52,8 @@ Fields:
 - `provider`, `model` (active target for this session key)
 - `created_at`, `last_active`
 - `provider_sessions: dict[str, ProviderSessionData]`
+- `repo_name`, `repo_path`, `repo_id`
+- `scope_id`
 
 Provider bucket (`ProviderSessionData`):
 
@@ -46,6 +66,7 @@ Compatibility behavior:
 
 - legacy flat metrics/session fields are migrated into provider buckets
 - legacy storage keys are still accepted
+- missing scope fields are recomputed from chat/topic/repo/provider session data
 
 ## `SessionManager` API
 

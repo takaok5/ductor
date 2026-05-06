@@ -334,6 +334,7 @@ When extras are configured, the supervisor startup timeout is dynamically extend
 | `enabled` | `bool` | `false` | Master toggle |
 | `interval_minutes` | `int` | `30` | Loop interval |
 | `cooldown_minutes` | `int` | `5` | Skip if user active recently |
+| `max_runs_per_hour` | `int` | `6` | Per chat/topic cap for heartbeat turns that reach the main session |
 | `quiet_start` | `int` | `21` | Quiet start hour in `user_timezone` |
 | `quiet_end` | `int` | `8` | Quiet end hour in `user_timezone` |
 | `prompt` | `str` | default prompt | Multiline default prompt references `MAINMEMORY.md` and `cron_tasks/` |
@@ -466,11 +467,14 @@ Cleanup implementation detail:
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `enabled` | `bool` | `false` | Master toggle |
+| `wake_enabled` | `bool` | `true` | Kill switch for `wake` hooks that resume the main session; `cron_task` hooks still run |
+| `wake_max_per_hour` | `int` | `6` | Per-chat cap for webhook `wake` main-session resumes |
 | `host` | `str` | `"127.0.0.1"` | Bind address (localhost by default) |
 | `port` | `int` | `8742` | HTTP server port |
 | `token` | `str` | `""` | Global bearer fallback token (auto-generated when webhooks start) |
 | `max_body_bytes` | `int` | `262144` | Max request body size |
-| `rate_limit_per_minute` | `int` | `30` | Sliding-window rate limit |
+| `rate_limit_per_minute` | `int` | `30` | Sliding-window rate limit after hook auth succeeds |
+| `max_in_flight` | `int` | `3` | Max concurrent accepted webhook dispatches; excess valid requests return `too_many_in_flight` |
 
 ## `ApiConfig`
 

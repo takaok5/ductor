@@ -140,6 +140,15 @@ Modes:
 
 Prompt payload is wrapped with safety markers before execution.
 
+Webhook prompts created from Telegram automation setup are structured before they are stored. The generated provider prompt separates:
+
+- the external trigger payload, marked as untrusted;
+- the operator objective when the setup flow has one;
+- the active project protocol and final-line requirements;
+- the response contract for a single webhook event.
+
+These structured prompts are provider-facing. Telegram control panels, setup messages, queue notices, callback errors, and post-run follow-up panels remain bot service messages and are not sent as provider prompts.
+
 `cron_task` mode supports the same override/quiet/dependency fields as cron jobs.
 
 Quiet-hour behavior in `cron_task` mode:
@@ -159,10 +168,14 @@ Typical status values:
 - `error:timeout`
 - `error:exit_<code>`
 - `skipped:quiet_hours`
+- `skipped:wake_disabled`
+- `skipped:wake_rate_limited`
 
 Current transport limitation:
 
 - webhook `wake` depends on a configured wake handler and is currently wired by Telegram startup only
+- `webhooks.wake_enabled=false` is a kill switch for `wake` without disabling `cron_task` hooks
+- `webhooks.wake_max_per_hour` caps webhook-driven main-session resumes per chat
 - Matrix-primary setups do not provide that handler right now, so `wake` returns `error:no_wake_handler`
 - for Matrix-only deployments, use `cron_task` mode instead of `wake`
 
@@ -188,7 +201,9 @@ Observer behavior:
 
 Default ACK token: `HEARTBEAT_OK`.
 
-Default prompt asks the model to review memory + cron context and either send something useful or respond exactly with `HEARTBEAT_OK`.
+Default prompt uses the structured auto-reply contract and either sends a useful alert or responds exactly with `HEARTBEAT_OK`.
+
+Loops created from Telegram automation setup use a structured auto-reply prompt. The generated provider prompt includes the operator objective, the exact ACK token for no-op responses, project protocol guardrails, and a response contract that forbids starting another cycle automatically.
 
 ### Group targets
 
@@ -258,6 +273,7 @@ Cleanup also prunes empty subdirectories after deletion, so dated upload folders
     "enabled": false,
     "interval_minutes": 30,
     "cooldown_minutes": 5,
+    "max_runs_per_hour": 6,
     "quiet_start": 21,
     "quiet_end": 8,
     "ack_token": "HEARTBEAT_OK"
@@ -271,9 +287,12 @@ Cleanup also prunes empty subdirectories after deletion, so dated upload folders
   },
   "webhooks": {
     "enabled": false,
+    "wake_enabled": true,
+    "wake_max_per_hour": 6,
     "host": "127.0.0.1",
     "port": 8742,
-    "rate_limit_per_minute": 30
+    "rate_limit_per_minute": 30,
+    "max_in_flight": 3
   }
 }
 ```

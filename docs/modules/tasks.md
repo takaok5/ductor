@@ -85,9 +85,15 @@ Cancellation behavior:
 Tasks preserve topic context:
 
 - `TaskEntry.thread_id` stores origin topic/thread
+- `TaskEntry.scope_id`, `repo_path`, `repo_id`, and `provider_session_id` store
+  the canonical execution scope for multi-repo routing
 - `create_task.py` forwards `DUCTOR_CHAT_ID` and `DUCTOR_TOPIC_ID` to `/tasks/create`
 - result/question envelopes map `thread_id -> topic_id`
 - parent-session injection resumes the correct topic session
+
+Scope metadata is preserved on `TaskResult`, even when two tasks finish out of
+order. Parent injection and Auto continua use that metadata to avoid delivering
+Scope A's result into Scope B.
 
 ## InternalAgentAPI endpoints
 

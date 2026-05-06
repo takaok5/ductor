@@ -63,6 +63,9 @@ Flow order:
 3. dedupe by `chat_id:message_id`
 4. queue indicator when lock is busy (`mq:<entry_id>` cancel callback)
 5. lock by `SessionKey.lock_key` (topic-aware)
+6. foreground execution additionally uses scoped runtime metadata and a global
+   parallel-scope cap, so two different chat/topics can run concurrently while
+   each individual topic remains serialized.
 
 Quick commands:
 
@@ -74,6 +77,12 @@ Queue APIs:
 - `has_pending(chat_id)`
 - `cancel_entry(chat_id, entry_id)`
 - `drain_pending(chat_id)`
+
+Repo/model/session mutation callbacks check the scoped busy state before
+changing state. A repo switch is blocked when the current scope has active
+foreground work, active background tasks, queued prompts, inflight recovery, or
+Auto continua enabled. The user is shown safe alternatives instead of mutating
+the active scope.
 
 ## Topic support
 
@@ -142,8 +151,23 @@ Special callback namespaces:
 - `tsc:*` task selector
 - `ns:*` named-session follow-up callbacks
 - `sf:*` / `sf!` file browser
+- `pln:*` plan-mode approve/reject callbacks
 
 Selector callbacks use shared helpers in `messenger/telegram/callbacks.py` and selector response types from `orchestrator/selectors/models.py`.
+
+## Per-scope plan mode
+
+Telegram `/plan ...` creates an approval draft for the current chat/topic scope
+instead of immediately executing the provider turn. The draft records the prompt,
+scope ID, repo path/id, and provider session ID. Inline callbacks then either:
+
+- approve: execute only if the current scope/repo/provider session still matches
+  the draft
+- reject: clear the draft without execution
+- stale/cross-scope: refuse execution and ask for a fresh draft
+
+This prevents a plan button generated in one topic/repo from starting a turn in
+another topic/repo after context changed.
 
 ## Observer and task integration
 

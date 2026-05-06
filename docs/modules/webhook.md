@@ -69,6 +69,8 @@ Validation order for POST:
 6. auth validation
 7. dispatch async (`202` response immediately)
 
+Valid requests are rejected before dispatch when `webhooks.max_in_flight` is already reached.
+
 ## Observer startup
 
 When `webhooks.enabled=true`:
@@ -95,6 +97,8 @@ When `webhooks.enabled=true`:
 - observer calls wake handler for each `allowed_user_id`
 - bot wake handler acquires per-chat lock and routes through normal orchestrator message flow
 - result status is `success` only if at least one non-empty response is produced
+- `webhooks.wake_enabled=false` skips wake hooks with `skipped:wake_disabled` without resuming the main session
+- `webhooks.wake_max_per_hour` caps accepted wake resumes per chat over a rolling hour
 
 Current transport limitation:
 
@@ -119,6 +123,8 @@ One-shot isolated run in task folder:
 - `error:not_found`
 - `error:no_wake_handler`
 - `error:no_response`
+- `skipped:wake_disabled`
+- `skipped:wake_rate_limited`
 - `error:no_task_folder`
 - `error:folder_missing`
 - `error:cli_not_found_claude`

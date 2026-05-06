@@ -16,12 +16,13 @@ ductor routes chat input to official provider CLIs (`claude`, `codex`, `gemini`)
 10. `docs/modules/bus.md` -- unified Envelope/MessageBus delivery architecture.
 11. `docs/modules/session.md` -- transport-aware `SessionKey(transport, chat_id, topic_id)` isolation model.
 12. `docs/modules/tasks.md` -- delegated task system (`TaskHub`) and `/tasks/*` API.
-13. `docs/modules/api.md` -- direct WebSocket ingress and HTTP file endpoints.
-14. `docs/modules/cli.md` -- provider wrappers, stream parsing, process control.
-15. `docs/modules/cli_commands.md` -- CLI command split from `__main__.py`.
-16. `docs/modules/workspace.md` -- `~/.ductor` seeding, rules sync, skill sync.
-17. `docs/modules/multiagent.md` -- supervisor, bus bridge, sub-agent runtime.
-18. Remaining module docs (`background`, `cron`, `webhook`, `heartbeat`, `cleanup`, `infra`, `supervisor`, `security`, `logging`, `files`, `text`, `skill_system`).
+13. `docs/operator_multi_scope.md` -- operator runbook for parallel Telegram topics/repos.
+14. `docs/modules/api.md` -- direct WebSocket ingress and HTTP file endpoints.
+15. `docs/modules/cli.md` -- provider wrappers, stream parsing, process control.
+16. `docs/modules/cli_commands.md` -- CLI command split from `__main__.py`.
+17. `docs/modules/workspace.md` -- `~/.ductor` seeding, rules sync, skill sync.
+18. `docs/modules/multiagent.md` -- supervisor, bus bridge, sub-agent runtime.
+19. Remaining module docs (`background`, `cron`, `webhook`, `heartbeat`, `cleanup`, `infra`, `supervisor`, `security`, `logging`, `files`, `text`, `skill_system`).
 
 ## System in 60 Seconds
 
@@ -59,6 +60,7 @@ Runtime behavior notes:
 - [Developer Quickstart](developer_quickstart.md)
 - [Configuration](config.md)
 - [Release Notes v0.16.0](release_notes_v0.16.0.md)
+- [Operator Multi-Scope Runbook](operator_multi_scope.md)
 - Module docs:
   - [setup_wizard](modules/setup_wizard.md)
   - [service_management](modules/service_management.md)
