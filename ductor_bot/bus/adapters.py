@@ -112,13 +112,16 @@ def from_heartbeat(
 
 
 def from_webhook_cron_result(result: WebhookResult) -> Envelope:
-    """Convert a webhook cron_task result (broadcast)."""
+    """Convert a webhook cron_task result to unicast when routing is known."""
+    delivery = DeliveryMode.UNICAST if result.chat_id else DeliveryMode.BROADCAST
     return Envelope(
         origin=Origin.WEBHOOK_CRON,
-        chat_id=0,
+        chat_id=result.chat_id,
+        topic_id=result.topic_id,
+        transport=result.transport,
         result_text=result.result_text,
         status=result.status,
-        delivery=DeliveryMode.BROADCAST,
+        delivery=delivery,
         lock_mode=LockMode.NONE,
         metadata={
             "hook_id": result.hook_id,
@@ -220,6 +223,10 @@ def from_task_result(result: TaskResult) -> Envelope:
         provider=result.provider,
         model=result.model,
         session_id=result.session_id,
+        scope_id=result.scope_id,
+        repo_path=result.repo_path,
+        repo_id=result.repo_id,
+        provider_session_id=result.provider_session_id,
         metadata={
             "task_id": result.task_id,
             "name": result.name,

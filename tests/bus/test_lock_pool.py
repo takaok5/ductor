@@ -38,6 +38,15 @@ def test_get_different_topics() -> None:
     assert len(pool) == 2
 
 
+def test_get_scope_key() -> None:
+    pool = LockPool()
+    a = pool.get(("scope", "scope-a"))
+    b = pool.get(("scope", "scope-a"))
+    c = pool.get(("scope", "scope-b"))
+    assert a is b
+    assert a is not c
+
+
 def test_is_locked_false_when_no_lock() -> None:
     pool = LockPool()
     assert pool.is_locked(99) is False

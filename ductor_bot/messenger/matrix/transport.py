@@ -199,6 +199,22 @@ class MatrixTransport:
         )
         await matrix_send_rich(self._bot.client, room_id, text)
 
+    async def _deliver_webhook_cron(self, env: Envelope) -> None:
+        room_id = self._resolve_room(env)
+        if not room_id:
+            logger.warning(
+                "Webhook cron unicast: cannot resolve chat_id=%d, falling back to broadcast",
+                env.chat_id,
+            )
+            await self._broadcast_webhook_cron(env)
+            return
+        title = env.metadata.get("hook_title", "?")
+        await matrix_send_rich(
+            self._bot.client,
+            room_id,
+            _format_webhook_cron_text(title, env.result_text, env.status),
+        )
+
     # -- Origin handlers (broadcast) ----------------------------------------
 
     async def _broadcast_cron(self, env: Envelope) -> None:
@@ -215,12 +231,7 @@ class MatrixTransport:
 
     async def _broadcast_webhook_cron(self, env: Envelope) -> None:
         title = env.metadata.get("hook_title", "?")
-        text = (
-            f"**WEBHOOK (CRON TASK): {title}**\n\n{env.result_text}"
-            if env.result_text
-            else f"**WEBHOOK (CRON TASK): {title}**\n\n_{env.status}_"
-        )
-        await self._broadcast(text)
+        await self._broadcast(_format_webhook_cron_text(title, env.result_text, env.status))
 
     async def _broadcast(self, text: str) -> None:
         """Send to all allowed rooms (falls back to last active room)."""
@@ -248,9 +259,16 @@ _HANDLERS: dict[Origin, _Handler] = {
     Origin.TASK_RESULT: MatrixTransport._deliver_task_result,
     Origin.TASK_QUESTION: MatrixTransport._deliver_task_question,
     Origin.WEBHOOK_WAKE: MatrixTransport._deliver_webhook_wake,
+    Origin.WEBHOOK_CRON: MatrixTransport._deliver_webhook_cron,
 }
 
 _BROADCAST_HANDLERS: dict[Origin, _Handler] = {
     Origin.CRON: MatrixTransport._broadcast_cron,
     Origin.WEBHOOK_CRON: MatrixTransport._broadcast_webhook_cron,
 }
+
+
+def _format_webhook_cron_text(title: object, result_text: str, status: str) -> str:
+    if result_text:
+        return f"**WEBHOOK (CRON TASK): {title}**\n\n{result_text}"
+    return f"**WEBHOOK (CRON TASK): {title}**\n\n_{status}_"

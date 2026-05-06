@@ -162,6 +162,42 @@ async def test_injection_updates_result_text() -> None:
     t.deliver.assert_awaited_once()
 
 
+async def test_scoped_injection_passes_scope_metadata() -> None:
+    bus = MessageBus()
+    t = _mock_transport()
+    bus.register_transport(t)
+
+    injector = AsyncMock()
+    injector.inject_prompt = AsyncMock(return_value="Scoped response")
+    bus.set_injector(injector)
+
+    env = _env(
+        needs_injection=True,
+        prompt="Scoped prompt",
+        lock_mode=LockMode.REQUIRED,
+        chat_id=10,
+        topic_id=22,
+        scope_id="scope-a",
+        repo_path="C:/repo-a",
+        repo_id="repo-a",
+        provider_session_id="thread-a",
+    )
+    await bus.submit(env)
+
+    injector.inject_prompt.assert_awaited_once_with(
+        "Scoped prompt",
+        10,
+        f"cron:{env.envelope_id}",
+        topic_id=22,
+        transport="tg",
+        scope_id="scope-a",
+        repo_path="C:/repo-a",
+        repo_id="repo-a",
+        provider_session_id="thread-a",
+    )
+    assert env.result_text == "Scoped response"
+
+
 async def test_injection_skipped_without_prompt() -> None:
     bus = MessageBus()
     t = _mock_transport()

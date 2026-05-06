@@ -393,6 +393,26 @@ class TestCronBroadcast:
 
 
 class TestWebhookCronBroadcast:
+    async def test_delivers_to_room_when_unicast(self) -> None:
+        transport, bot = _make_transport()
+        env = _env(
+            origin=Origin.WEBHOOK_CRON,
+            chat_id=10,
+            result_text="Deployed v3",
+            status="success",
+            metadata={"hook_title": "Deploy"},
+        )
+
+        with patch(
+            "ductor_bot.messenger.matrix.transport.matrix_send_rich", new_callable=AsyncMock
+        ) as mock_send:
+            await transport.deliver(env)
+
+        bot.id_map.int_to_room.assert_called_once_with(10)
+        mock_send.assert_awaited_once()
+        assert mock_send.call_args[0][1] == "!room1:test"
+        assert "WEBHOOK (CRON TASK)" in mock_send.call_args[0][2]
+
     async def test_broadcasts_with_text(self) -> None:
         transport, _ = _make_transport()
         env = _env(

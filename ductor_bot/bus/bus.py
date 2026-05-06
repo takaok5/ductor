@@ -39,7 +39,7 @@ class SessionInjector(Protocol):
     ``envelope.needs_injection`` is True.
     """
 
-    async def inject_prompt(
+    async def inject_prompt(  # noqa: PLR0913
         self,
         prompt: str,
         chat_id: int,
@@ -47,6 +47,10 @@ class SessionInjector(Protocol):
         *,
         topic_id: int | None = None,
         transport: str = "tg",
+        scope_id: str = "",
+        repo_path: str = "",
+        repo_id: str = "",
+        provider_session_id: str = "",
     ) -> str:
         """Execute *prompt* in the active session. Returns response text."""
         ...
@@ -129,13 +133,26 @@ class MessageBus:
         if envelope.needs_injection and self._injector and envelope.prompt:
             label = f"{envelope.origin.value}:{envelope.envelope_id}"
             try:
-                response = await self._injector.inject_prompt(
-                    envelope.prompt,
-                    envelope.chat_id,
-                    label,
-                    topic_id=envelope.topic_id,
-                    transport=envelope.transport,
-                )
+                if envelope.scope_id:
+                    response = await self._injector.inject_prompt(
+                        envelope.prompt,
+                        envelope.chat_id,
+                        label,
+                        topic_id=envelope.topic_id,
+                        transport=envelope.transport,
+                        scope_id=envelope.scope_id,
+                        repo_path=envelope.repo_path,
+                        repo_id=envelope.repo_id,
+                        provider_session_id=envelope.provider_session_id,
+                    )
+                else:
+                    response = await self._injector.inject_prompt(
+                        envelope.prompt,
+                        envelope.chat_id,
+                        label,
+                        topic_id=envelope.topic_id,
+                        transport=envelope.transport,
+                    )
                 envelope.result_text = response
             except Exception:
                 logger.exception(

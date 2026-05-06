@@ -141,6 +141,36 @@ class TestWebhookWakeFilter:
         env = transport.deliver_broadcast.call_args[0][0]
         assert env.origin == Origin.WEBHOOK_CRON
 
+    async def test_webhook_callback_routes_cron_task_to_chat_topic(self) -> None:
+        from ductor_bot.webhook.models import WebhookResult
+
+        mgr = _make_observers()
+        mgr.webhook = MagicMock()
+        bus = MessageBus()
+        transport = AsyncMock()
+        transport.transport_name = "tg"
+        bus.register_transport(transport)
+        mgr.wire_to_bus(bus)
+
+        handler = mgr.webhook.set_result_handler.call_args[0][0]
+
+        result = WebhookResult(
+            hook_id="h1",
+            hook_title="Deploy",
+            mode="cron_task",
+            result_text="Deployed v3",
+            status="success",
+            chat_id=10,
+            topic_id=33,
+        )
+        await handler(result)
+        transport.deliver.assert_awaited_once()
+        transport.deliver_broadcast.assert_not_awaited()
+        env = transport.deliver.call_args[0][0]
+        assert env.origin == Origin.WEBHOOK_CRON
+        assert env.chat_id == 10
+        assert env.topic_id == 33
+
 
 # ---------------------------------------------------------------------------
 # Integration: wired callback actually reaches bus

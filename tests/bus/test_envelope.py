@@ -61,6 +61,11 @@ def test_envelope_lock_key_with_topic() -> None:
     assert env.lock_key == (42, 7)
 
 
+def test_envelope_lock_key_uses_scope_when_present() -> None:
+    env = Envelope(origin=Origin.INTERAGENT, chat_id=42, topic_id=7, scope_id="scope-a")
+    assert env.lock_key == ("scope", "scope-a")
+
+
 def test_envelope_created_at_is_set() -> None:
     env = Envelope(origin=Origin.BACKGROUND, chat_id=1)
     assert env.created_at > 0

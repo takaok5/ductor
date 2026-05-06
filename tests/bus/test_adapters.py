@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, cast
 
 from ductor_bot.bus.adapters import (
     from_background_result,
@@ -16,6 +17,12 @@ from ductor_bot.bus.adapters import (
     from_webhook_wake,
 )
 from ductor_bot.bus.envelope import DeliveryMode, LockMode, Origin
+
+if TYPE_CHECKING:
+    from ductor_bot.background.models import BackgroundResult
+    from ductor_bot.multiagent.bus import AsyncInterAgentResult
+    from ductor_bot.tasks.models import TaskResult
+    from ductor_bot.webhook.models import WebhookResult
 
 # -- Fake result types (avoid importing real models with heavy deps) -----------
 
@@ -42,6 +49,9 @@ class _FakeWebhookResult:
     hook_title: str = "Deploy"
     result_text: str = "deployed"
     status: str = "success"
+    chat_id: int = 0
+    topic_id: int | None = None
+    transport: str = "tg"
 
 
 @dataclass
@@ -78,13 +88,33 @@ class _FakeTaskResult:
     task_folder: str = "/tmp/tasks/t1"
     original_prompt: str = "find info about X"
     thread_id: int | None = None
+    scope_id: str = ""
+    repo_path: str = ""
+    repo_id: str = ""
+    provider_session_id: str = ""
+
+
+def _background(result: _FakeBackgroundResult) -> BackgroundResult:
+    return cast("BackgroundResult", result)
+
+
+def _webhook(result: _FakeWebhookResult) -> WebhookResult:
+    return cast("WebhookResult", result)
+
+
+def _interagent(result: _FakeInterAgentResult) -> AsyncInterAgentResult:
+    return cast("AsyncInterAgentResult", result)
+
+
+def _task(result: _FakeTaskResult) -> TaskResult:
+    return cast("TaskResult", result)
 
 
 # -- Tests ---------------------------------------------------------------------
 
 
 def test_from_background_result() -> None:
-    env = from_background_result(_FakeBackgroundResult())
+    env = from_background_result(_background(_FakeBackgroundResult()))
     assert env.origin == Origin.BACKGROUND
     assert env.chat_id == 100
     assert env.delivery == DeliveryMode.UNICAST
@@ -97,7 +127,7 @@ def test_from_background_result() -> None:
 
 
 def test_from_background_result_error() -> None:
-    env = from_background_result(_FakeBackgroundResult(status="error:timeout"))
+    env = from_background_result(_background(_FakeBackgroundResult(status="error:timeout")))
     assert env.is_error
 
 
@@ -144,11 +174,21 @@ def test_from_heartbeat_with_topic_id() -> None:
 
 
 def test_from_webhook_cron_result() -> None:
-    env = from_webhook_cron_result(_FakeWebhookResult())
+    env = from_webhook_cron_result(_webhook(_FakeWebhookResult()))
     assert env.origin == Origin.WEBHOOK_CRON
     assert env.delivery == DeliveryMode.BROADCAST
     assert env.lock_mode == LockMode.NONE
     assert env.metadata["hook_title"] == "Deploy"
+
+
+def test_from_webhook_cron_result_routes_to_chat_topic() -> None:
+    env = from_webhook_cron_result(_webhook(_FakeWebhookResult(chat_id=100, topic_id=22)))
+    assert env.origin == Origin.WEBHOOK_CRON
+    assert env.chat_id == 100
+    assert env.topic_id == 22
+    assert env.transport == "tg"
+    assert env.delivery == DeliveryMode.UNICAST
+    assert env.lock_mode == LockMode.NONE
 
 
 def test_from_webhook_wake() -> None:
@@ -161,7 +201,7 @@ def test_from_webhook_wake() -> None:
 
 
 def test_from_interagent_success() -> None:
-    env = from_interagent_result(_FakeInterAgentResult(), chat_id=100)
+    env = from_interagent_result(_interagent(_FakeInterAgentResult()), chat_id=100)
     assert env.origin == Origin.INTERAGENT
     assert env.chat_id == 100
     assert env.status == "success"
@@ -172,7 +212,9 @@ def test_from_interagent_success() -> None:
 
 
 def test_from_interagent_error() -> None:
-    env = from_interagent_result(_FakeInterAgentResult(success=False, error="timeout"), chat_id=100)
+    env = from_interagent_result(
+        _interagent(_FakeInterAgentResult(success=False, error="timeout")), chat_id=100
+    )
     assert env.status == "error"
     assert env.is_error
     assert env.lock_mode == LockMode.NONE
@@ -183,7 +225,7 @@ def test_from_interagent_error() -> None:
 def test_from_interagent_result_uses_result_chat_id() -> None:
     """When result carries chat_id, it overrides the fallback chat_id."""
     env = from_interagent_result(
-        _FakeInterAgentResult(chat_id=777, topic_id=42),
+        _interagent(_FakeInterAgentResult(chat_id=777, topic_id=42)),
         chat_id=100,
     )
     assert env.chat_id == 777
@@ -193,7 +235,7 @@ def test_from_interagent_result_uses_result_chat_id() -> None:
 def test_from_interagent_result_falls_back_to_default_chat_id() -> None:
     """When result has no chat_id (0), falls back to the provided default."""
     env = from_interagent_result(
-        _FakeInterAgentResult(chat_id=0, topic_id=None),
+        _interagent(_FakeInterAgentResult(chat_id=0, topic_id=None)),
         chat_id=100,
     )
     assert env.chat_id == 100
@@ -203,7 +245,7 @@ def test_from_interagent_result_falls_back_to_default_chat_id() -> None:
 def test_from_interagent_error_preserves_topic_id() -> None:
     """topic_id is preserved on error results too."""
     env = from_interagent_result(
-        _FakeInterAgentResult(success=False, error="fail", chat_id=555, topic_id=99),
+        _interagent(_FakeInterAgentResult(success=False, error="fail", chat_id=555, topic_id=99)),
         chat_id=100,
     )
     assert env.chat_id == 555
@@ -212,7 +254,7 @@ def test_from_interagent_error_preserves_topic_id() -> None:
 
 
 def test_from_task_result_done() -> None:
-    env = from_task_result(_FakeTaskResult())
+    env = from_task_result(_task(_FakeTaskResult()))
     assert env.origin == Origin.TASK_RESULT
     assert env.chat_id == 100
     assert env.topic_id is None
@@ -228,13 +270,30 @@ def test_from_task_result_done() -> None:
 
 
 def test_from_task_result_with_topic() -> None:
-    env = from_task_result(_FakeTaskResult(thread_id=42))
+    env = from_task_result(_task(_FakeTaskResult(thread_id=42)))
     assert env.chat_id == 100
     assert env.topic_id == 42
 
 
+def test_from_task_result_preserves_scope_metadata() -> None:
+    env = from_task_result(
+        _task(_FakeTaskResult(
+            thread_id=42,
+            scope_id="tg:100:42:repo-a",
+            repo_path="C:/repos/a",
+            repo_id="repo-a",
+            provider_session_id="provider-session-a",
+        ))
+    )
+    assert env.scope_id == "tg:100:42:repo-a"
+    assert env.repo_path == "C:/repos/a"
+    assert env.repo_id == "repo-a"
+    assert env.provider_session_id == "provider-session-a"
+    assert env.lock_key == ("scope", "tg:100:42:repo-a")
+
+
 def test_from_task_result_failed() -> None:
-    env = from_task_result(_FakeTaskResult(status="failed", error="crash"))
+    env = from_task_result(_task(_FakeTaskResult(status="failed", error="crash")))
     assert env.lock_mode == LockMode.REQUIRED
     assert env.needs_injection
     assert env.is_error
@@ -244,7 +303,7 @@ def test_from_task_result_failed() -> None:
 
 
 def test_from_task_result_cancelled() -> None:
-    env = from_task_result(_FakeTaskResult(status="cancelled"))
+    env = from_task_result(_task(_FakeTaskResult(status="cancelled")))
     assert env.lock_mode == LockMode.NONE
     assert not env.needs_injection
 
@@ -253,7 +312,7 @@ def test_from_task_result_preserves_parent_agent() -> None:
     """#73: parent_agent must round-trip through Envelope.metadata so the
     per-agent transport adapter can route the result back to the originating
     sub-agent's bot (not the main agent's)."""
-    env = from_task_result(_FakeTaskResult(parent_agent="sonic"))
+    env = from_task_result(_task(_FakeTaskResult(parent_agent="sonic")))
     assert env.metadata["parent_agent"] == "sonic"
 
 

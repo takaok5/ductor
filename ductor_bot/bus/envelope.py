@@ -84,7 +84,15 @@ class Envelope:
     session_name: str = ""
     session_id: str = ""
 
+    # -- Scope context --
+    scope_id: str = ""
+    repo_path: str = ""
+    repo_id: str = ""
+    provider_session_id: str = ""
+
     @property
-    def lock_key(self) -> tuple[int, int | None]:
+    def lock_key(self) -> tuple[object, ...]:
         """Key for per-session lock acquisition."""
+        if self.scope_id:
+            return ("scope", self.scope_id)
         return (self.chat_id, self.topic_id)
