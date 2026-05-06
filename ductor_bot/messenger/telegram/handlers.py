@@ -76,10 +76,10 @@ async def handle_abort(
     if orchestrator is None:
         return False
 
-    killed = await orchestrator.abort(chat_id)
+    key = get_session_key(message)
+    killed = await orchestrator.abort(chat_id, topic_id=key.topic_id)
     logger.info("Abort requested killed=%d", killed)
     text = stop_text(bool(killed), orchestrator.active_provider_name)
-    key = get_session_key(message)
     await send_rich(
         bot,
         chat_id,
